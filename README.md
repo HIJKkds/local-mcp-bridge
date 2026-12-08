@@ -84,9 +84,10 @@ uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py tools
 | 功能 | 参数 | 默认值 | 示例 |
 | :--- | :--- | :--- | :--- |
 | 指定工作区 | `--workspace` | 必填 | `--workspace "/path/to/workspace"` |
-| 指定权限（读写删） | `--permissions` | `r`（只读） | `--permissions r` / `rw` / `rwd` |
-| 指定工具白名单 | `--tools` | 按权限自动启用 | `--tools list_files,read_file,write_file` |
+| 指定权限（读写删） | `--permissions` | `r`（只读：含读/列/搜索） | `--permissions r` / `rw` / `rwd` |
+| 指定工具白名单 | `--tools` | 按权限自动启用 | `--tools list_files,read_file` |
 | 永久删除（默认软删到 `.mcp_trash`） | `--hard-delete` | 关闭 | `--permissions rwd --hard-delete` |
+| Tailscale 多实例端口隔离 | `--tailscale-https-port` | `443` | `--tailscale-https-port 8443`（可选 `443/8443/10000`） |
 | 指定开启时段 | `--active-window` | 不限 | `--active-window "09:00-22:00"`（支持跨夜 `22:00-06:00`） |
 | 未到时段自动等待启动 | `--wait-for-window` | 关闭 | `--active-window "09:00-22:00" --wait-for-window --foreground` |
 | 最长自动运行时间 | `--ttl` | `240` 分钟 | `--ttl 120`（`0` 表示关闭） |

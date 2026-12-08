@@ -55,8 +55,8 @@ uv run "<SKILL_DIR>/scripts/mcpctl.py" doctor
 
 1. **受限工作区（`--workspace`）**：用户指定的隔离目录（必填）。
 2. **权限与工具（`--permissions` / `--tools`）**：
-   - 权限：`r`（默认只读）、`rw`（读写）、`rwd`（读写删，默认软删到 `.mcp_trash`）。
-   - 工具：可留空按权限自动开启，或精确指定逗号分隔列表（如 `--tools list_files,read_file,write_file`）。
+   - 权限：`r`（默认只读，启用 `list_files`、`read_file`、`search_text`）、`rw`（读写）、`rwd`（读写删，默认软删到 `.mcp_trash` 且防重名覆盖）。
+   - 工具：可留空按权限自动启用对应工具集，或精确指定逗号分隔白名单（如 `--tools list_files,read_file`）。
 3. **固定公网地址方案（必须完整呈现以下 3 项让用户选择）**：
    - **方案 1：Tailscale Funnel（无自有域名首选 · 0 成本永久 `*.ts.net`）**
    - **方案 2：Cloudflare Named Tunnel（有自有域名首选 · 工业级稳定）**
@@ -88,7 +88,7 @@ uv run "<SKILL_DIR>/scripts/mcpctl.py" doctor
      --ttl 240 \
      --replace --foreground --json
    ```
-   若 Tailnet 未开启 Funnel，把脚本输出的一键开启链接发给用户点击后重试同一命令。
+   若 Tailnet 未开启 Funnel，把脚本输出的一键开启链接发给用户点击后重试同一命令。多实例并行时可通过 `--tailscale-https-port 8443` 或 `10000` 隔离，停止时仅关闭对应端口，不影响其他 Funnel 服务。
 
 #### 方案 2：Cloudflare Named Tunnel（`--provider named`）
 

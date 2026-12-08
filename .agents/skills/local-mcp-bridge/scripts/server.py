@@ -8,16 +8,16 @@
 
 Capabilities:
 - Loopback-only binding (127.0.0.1) & high-entropy secret path (refuses /mcp)
-- Strict directory sandbox + hidden file/dir isolation
+- Strict directory sandbox + hidden file/dir isolation + extension check before exists()
 - Granular permissions: r (read), w (write), d (delete) — default r
 - Exact tool allowlist (--tools), double-checked against permissions
-- Safe soft-delete to <BASE_DIR>/.mcp_trash by default (hard delete requires explicit opt-in)
+- Collision-free soft-delete to <BASE_DIR>/.mcp_trash by default
 - Active time window enforcement (--active-window HH:MM-HH:MM)
 - Auto-shutdown watchdogs:
   - Idle access timeout (scanner-proof, resets only on exact secret_path)
-  - Idle edit timeout (resets on MCP write/delete calls OR local workspace file edits)
+  - Idle edit timeout (resets on MCP write/delete calls OR local workspace file edits, skips heavy dirs)
   - Hard max runtime TTL
-- Full teardown on expiry (kills tunnel PID from state.json + disables Tailscale Funnel)
+- Full teardown on expiry (kills tunnel PID from state.json + disables only this instance's Tailscale Funnel port)
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ import json
 import os
 import secrets
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -35,11 +34,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+# Ensure sibling _common.py is importable regardless of working directory
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
 import uvicorn
 from fastmcp import FastMCP
 from starlette.middleware import Middleware
 
-IS_WINDOWS = os.name == "nt"
+from _common import TOOL_CATALOG, is_in_active_window, kill_pid, parse_active_window
 
 DEFAULT_ALLOWED_EXTENSIONS = {
     ".txt",
@@ -52,23 +56,21 @@ DEFAULT_ALLOWED_EXTENSIONS = {
     ".yml",
 }
 
-# Tool catalog mapping tool_name -> required permission flag ("r", "w", or "d")
-TOOL_CATALOG: dict[str, str] = {
-    "list_files": "r",
-    "read_file": "r",
-    "search_text": "r",
-    "write_file": "w",
-    "append_file": "w",
-    "make_dir": "w",
-    "delete_file": "d",
+HEAVY_SKIP_DIRS = {
+    "node_modules",
+    "__pycache__",
+    "venv",
+    "dist",
+    "build",
+    "target",
 }
+MAX_FINGERPRINT_FILES = 5000
 
 SERVER_NAME = os.getenv("MCP_SERVER_NAME", "LocalWorkspace")
 BASE_DIR = Path(os.getenv("MCP_WORKSPACE_DIR", "./mcp_workspace")).resolve()
 BASE_DIR.mkdir(parents=True, exist_ok=True)
 
 MAX_FILE_SIZE_BYTES = int(os.getenv("MCP_MAX_FILE_BYTES", str(1 * 1024 * 1024)))
-PROFILE = os.getenv("MCP_PROFILE", "readonly").strip().lower()
 ALLOW_HIDDEN = os.getenv("MCP_ALLOW_HIDDEN", "0").strip() == "1"
 HARD_DELETE = os.getenv("MCP_HARD_DELETE", "0").strip() == "1"
 TRASH_DIR_NAME = ".mcp_trash"
@@ -92,37 +94,27 @@ def _parse_permissions(raw: str) -> set[str]:
     return set(cleaned)
 
 
-def _resolve_enabled_tools(perms: set[str], raw_tools: str, profile: str) -> list[str]:
+def _resolve_enabled_tools(perms: set[str], raw_tools: str) -> list[str]:
     if raw_tools.strip():
         requested = [t.strip() for t in raw_tools.split(",") if t.strip()]
         unknown = [t for t in requested if t not in TOOL_CATALOG]
         if unknown:
             raise ValueError(f"未知的工具名称: {', '.join(unknown)}（可选: {', '.join(TOOL_CATALOG)}）")
         for tool_name in requested:
-            req_perm = TOOL_CATALOG[tool_name]
+            req_perm = TOOL_CATALOG[tool_name]["permission"]
             if req_perm not in perms:
                 raise ValueError(
                     f"安全拦截：工具 '{tool_name}' 需要 '{req_perm}' 权限，但当前仅授权 '{''.join(sorted(perms))}'"
                 )
-        # Preserve unique order
         return list(dict.fromkeys(requested))
 
-    enabled: list[str] = []
-    if "r" in perms:
-        enabled.extend(["list_files", "read_file"])
-        if profile == "readonly-search":
-            enabled.append("search_text")
-    if "w" in perms:
-        enabled.extend(["write_file", "append_file", "make_dir"])
-    if "d" in perms:
-        enabled.append("delete_file")
-    return enabled
+    # Consistent with TOOL_CATALOG: every tool whose required permission is granted is enabled by default.
+    return [name for name, meta in TOOL_CATALOG.items() if meta["permission"] in perms]
 
 
 PERMISSIONS = _parse_permissions(os.getenv("MCP_PERMISSIONS", "r"))
-ENABLED_TOOLS = _resolve_enabled_tools(PERMISSIONS, os.getenv("MCP_TOOLS", ""), PROFILE)
+ENABLED_TOOLS = _resolve_enabled_tools(PERMISSIONS, os.getenv("MCP_TOOLS", ""))
 
-# Shared mutable state for watchdogs
 _ACTIVITY_STATE = {
     "last_access": time.monotonic(),
     "last_edit": time.monotonic(),
@@ -184,9 +176,9 @@ if "read_file" in ENABLED_TOOLS:
     def read_file(file_path: str) -> str:
         """安全读取本地工作区内的纯文本文件内容（受后缀白名单与大小限制）"""
         target = _safe_path(file_path)
+        _check_ext_allowed(target)
         if not target.exists() or not target.is_file():
             raise FileNotFoundError(f"文件不存在: {file_path}")
-        _check_ext_allowed(target)
         if target.stat().st_size > MAX_FILE_SIZE_BYTES:
             limit_kb = MAX_FILE_SIZE_BYTES // 1024
             raise ValueError(f"安全拦截：文件超过 {limit_kb} KB 大小限制")
@@ -274,9 +266,9 @@ if "append_file" in ENABLED_TOOLS:
         target = _safe_path(file_path)
         _check_ext_allowed(target)
         add_bytes = content.encode("utf-8")
-        existing_size = target.stat().st_size if target.exists() and target.is_file() else 0
         if target.exists() and target.is_dir():
             raise IsADirectoryError(f"目标是目录而非文件: {file_path}")
+        existing_size = target.stat().st_size if target.exists() and target.is_file() else 0
         if existing_size + len(add_bytes) > MAX_FILE_SIZE_BYTES:
             limit_kb = MAX_FILE_SIZE_BYTES // 1024
             raise ValueError(f"安全拦截：追加后文件将超过 {limit_kb} KB 大小限制")
@@ -310,11 +302,12 @@ if "delete_file" in ENABLED_TOOLS:
         target = _safe_path(file_path)
         if target == BASE_DIR:
             raise ValueError("安全拦截：禁止删除工作区根目录")
+        # Check extension allowlist BEFORE exists() to prevent existence-probing side channels.
+        _check_ext_allowed(target)
         if not target.exists():
             raise FileNotFoundError(f"文件不存在: {file_path}")
         if target.is_dir():
             raise ValueError("安全拦截：delete_file 仅允许删除单个文件，不支持递归删目录")
-        _check_ext_allowed(target)
 
         rel = target.relative_to(BASE_DIR).as_posix()
         if HARD_DELETE:
@@ -325,8 +318,9 @@ if "delete_file" in ENABLED_TOOLS:
         trash_root = BASE_DIR / TRASH_DIR_NAME
         trash_root.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        nonce = secrets.token_hex(3)
         safe_flat = rel.replace("/", "__")
-        dest = trash_root / f"{stamp}_{safe_flat}"
+        dest = trash_root / f"{stamp}_{nonce}_{safe_flat}"
         shutil.move(str(target), str(dest))
         _touch_edit()
         return f"已安全移入回收目录 {TRASH_DIR_NAME}/{dest.name}（原路径: {rel}）"
@@ -348,45 +342,13 @@ class IdleActivityMiddleware:
         await self.app(scope, receive, send)
 
 
-def _parse_active_window(raw: str) -> tuple[int, int] | None:
-    """Parse 'HH:MM-HH:MM' into (start_minute_of_day, end_minute_of_day)."""
-    val = raw.strip()
-    if not val:
-        return None
-    parts = val.split("-")
-    if len(parts) != 2:
-        raise ValueError(f"无效的 --active-window 格式: {val}（应为 HH:MM-HH:MM，如 09:00-22:00）")
-    mins: list[int] = []
-    for part in parts:
-        hm = part.strip().split(":")
-        if len(hm) != 2:
-            raise ValueError(f"无效的时间格式: {part}（应为 HH:MM）")
-        h, m = int(hm[0]), int(hm[1])
-        if not (0 <= h <= 23 and 0 <= m <= 59):
-            raise ValueError(f"时间超出范围: {part}")
-        mins.append(h * 60 + m)
-    if mins[0] == mins[1]:
-        raise ValueError("--active-window 开始与结束时间不能相同")
-    return mins[0], mins[1]
-
-
-def _is_in_active_window(window: tuple[int, int], now: datetime | None = None) -> bool:
-    dt = now or datetime.now()
-    cur = dt.hour * 60 + dt.minute
-    start, end = window
-    if start < end:
-        return start <= cur < end
-    # Overnight window e.g. 22:00-06:00
-    return cur >= start or cur < end
-
-
 def _workspace_fingerprint() -> tuple[int, float]:
-    """Lightweight snapshot (entry_count, max_mtime_ns) of non-hidden workspace files for edit detection."""
+    """Bounded lightweight snapshot of non-hidden workspace files for edit detection."""
     count = 0
     max_mtime = 0.0
     try:
         for root, dirs, files in os.walk(BASE_DIR):
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in HEAVY_SKIP_DIRS]
             for name in files:
                 if name.startswith("."):
                     continue
@@ -398,33 +360,15 @@ def _workspace_fingerprint() -> tuple[int, float]:
                         max_mtime = st.st_mtime
                 except OSError:
                     continue
+                if count >= MAX_FINGERPRINT_FILES:
+                    return count, max_mtime
     except OSError:
         pass
     return count, max_mtime
 
 
-def _kill_pid(pid: int | None) -> None:
-    if not pid or pid <= 0:
-        return
-    if IS_WINDOWS:
-        subprocess.run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    else:
-        try:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-        except OSError:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-
-
 def _cleanup_on_shutdown() -> None:
-    """Tear down associated tunnel process, Tailscale Funnel, and state.json upon auto-shutdown."""
+    """Tear down associated tunnel process, this instance's Tailscale Funnel port, and state.json."""
     state_file_raw = os.getenv("MCP_STATE_FILE", "").strip()
     if state_file_raw:
         sf = Path(state_file_raw)
@@ -433,7 +377,7 @@ def _cleanup_on_shutdown() -> None:
                 state = json.loads(sf.read_text(encoding="utf-8"))
                 tunnel_pid = state.get("tunnel_pid")
                 if isinstance(tunnel_pid, int) and tunnel_pid > 0:
-                    _kill_pid(tunnel_pid)
+                    kill_pid(tunnel_pid)
             except Exception:
                 pass
             try:
@@ -443,11 +387,12 @@ def _cleanup_on_shutdown() -> None:
 
     ts_bin = os.getenv("MCP_TTL_TAILSCALE_BIN", "").strip()
     if ts_bin:
+        ts_port = os.getenv("MCP_TTL_TAILSCALE_HTTPS_PORT", "443").strip() or "443"
         ts_exe = ts_bin if Path(ts_bin).exists() else shutil.which("tailscale")
         if ts_exe:
             try:
                 subprocess.run(
-                    [ts_exe, "funnel", "--https=443", "off"],
+                    [ts_exe, "funnel", f"--https={ts_port}", "off"],
                     capture_output=True,
                     timeout=10,
                     check=False,
@@ -467,7 +412,7 @@ def _start_watchdogs(
 
     started_at = time.monotonic()
     fast_poll = any(0 < v <= 60 for v in (idle_seconds, idle_edit_seconds, ttl_seconds))
-    poll_interval = 1.0 if fast_poll else 5.0
+    poll_interval = 1.0 if fast_poll else 10.0
     last_fp = _workspace_fingerprint() if idle_edit_seconds > 0 else None
 
     def _loop() -> None:
@@ -476,7 +421,7 @@ def _start_watchdogs(
             time.sleep(poll_interval)
             now = time.monotonic()
 
-            if active_window is not None and not _is_in_active_window(active_window):
+            if active_window is not None and not is_in_active_window(active_window):
                 print(
                     "[*] 当前时间已超出允许开启时段 (--active-window)，自动终止服务并清理隧道。",
                     flush=True,
@@ -538,8 +483,8 @@ def main() -> None:
         sys.exit(2)
 
     active_window_raw = os.getenv("MCP_ACTIVE_WINDOW", "").strip()
-    active_window = _parse_active_window(active_window_raw)
-    if active_window is not None and not _is_in_active_window(active_window):
+    active_window = parse_active_window(active_window_raw)
+    if active_window is not None and not is_in_active_window(active_window):
         print(
             f"当前时间 ({datetime.now().strftime('%H:%M')}) 不在开启时段 ({active_window_raw}) 内，拒绝启动。",
             file=sys.stderr,

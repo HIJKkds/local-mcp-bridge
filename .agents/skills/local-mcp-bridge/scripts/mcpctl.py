@@ -7,18 +7,20 @@
 """One-click controller for local-mcp-bridge skill.
 
 Supports:
-- Custom isolated workspace (--workspace)
-- Granular permissions (--permissions r|rw|rwd) & safe soft-delete (--hard-delete opt-in)
+- Custom isolated workspace (--workspace) with pre-mkdir subtree security guard
+- Granular permissions (--permissions r|rw|rwd) & collision-free soft-delete (--hard-delete opt-in)
 - Exact tool allowlist (--tools list_files,read_file,...) & tool catalog (tools subcommand)
 - Active time window (--active-window HH:MM-HH:MM, optional --wait-for-window)
 - Auto-shutdown timers: --idle-timeout (no access), --idle-edit-timeout (no edits), --ttl (max runtime)
-- 3 stable public-URL options: Tailscale Funnel, Cloudflare Named Tunnel, Own VPS
+- 3 stable public-URL options: Tailscale Funnel (with per-port rollback & isolation), Cloudflare Named Tunnel, Own VPS
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import csv
+import io
 import json
 import os
 import re
@@ -34,28 +36,31 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+# Ensure sibling _common.py is importable regardless of working directory
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
 from fastmcp import Client
 
-IS_WINDOWS = os.name == "nt"
-SCRIPT_DIR = Path(__file__).resolve().parent
+from _common import (
+    IS_WINDOWS,
+    TOOL_CATALOG,
+    is_in_active_window,
+    kill_pid,
+    parse_active_window,
+    restrict_dir_mode,
+    restrict_file_mode,
+)
+
 SERVER_SCRIPT = SCRIPT_DIR / "server.py"
 DEFAULT_STATE_ROOT = Path.home() / ".local-mcp-bridge"
 
 TRYCF_URL_RE = re.compile(r"https://([a-z0-9-]+\.trycloudflare\.com)")
-TS_URL_RE = re.compile(r"https://([a-z0-9.-]+\.ts\.net)")
+TS_URL_RE = re.compile(r"https://([a-z0-9.-]+\.ts\.net(?::\d+)?)")
 LHR_DOMAIN_RE = re.compile(r"https://([a-z0-9-]+\.(?:app\.)?lhr\.life)")
 SAFE_SSH_TARGET_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$|^[A-Za-z0-9.-]+$")
 SAFE_TUNNEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-
-TOOL_CATALOG: dict[str, dict[str, str]] = {
-    "list_files": {"permission": "r", "description": "列出工作区子目录下的文件和文件夹"},
-    "read_file": {"permission": "r", "description": "读取白名单后缀的纯文本文件（<=1MB）"},
-    "search_text": {"permission": "r", "description": "在白名单纯文本文件中按关键词搜索"},
-    "write_file": {"permission": "w", "description": "创建或覆写工作区内的纯文本文件"},
-    "append_file": {"permission": "w", "description": "向工作区内的纯文本文件末尾追加内容"},
-    "make_dir": {"permission": "w", "description": "在工作区内创建子目录"},
-    "delete_file": {"permission": "d", "description": "安全删除单个文件（默认移入 .mcp_trash 回收目录）"},
-}
 
 
 def _now_iso() -> str:
@@ -92,6 +97,18 @@ def _find_tailscale() -> str | None:
             if Path(candidate).exists():
                 return candidate
     return None
+
+
+def _disable_tailscale_funnel(https_port: int = 443) -> None:
+    """Disable only the specific Funnel HTTPS port owned by this instance (never global reset)."""
+    ts = _find_tailscale()
+    if ts:
+        subprocess.run(
+            [ts, "funnel", f"--https={https_port}", "off"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
 
 
 def _validate_https_host(raw_url: str, flag_name: str) -> str:
@@ -154,62 +171,45 @@ def _validate_permissions_and_tools(permissions_raw: str, tools_raw: str) -> tup
     return canonical_perms, ",".join(dict.fromkeys(requested))
 
 
-def _parse_active_window(raw: str) -> tuple[int, int] | None:
-    val = raw.strip()
-    if not val:
-        return None
-    parts = val.split("-")
-    if len(parts) != 2:
-        raise ValueError(f"无效的 --active-window 格式: {val}（应为 HH:MM-HH:MM，如 09:00-22:00）")
-    mins: list[int] = []
-    for part in parts:
-        hm = part.strip().split(":")
-        if len(hm) != 2:
-            raise ValueError(f"无效的时间格式: {part}（应为 HH:MM）")
-        h, m = int(hm[0]), int(hm[1])
-        if not (0 <= h <= 23 and 0 <= m <= 59):
-            raise ValueError(f"时间超出范围: {part}")
-        mins.append(h * 60 + m)
-    if mins[0] == mins[1]:
-        raise ValueError("--active-window 开始与结束时间不能相同")
-    return mins[0], mins[1]
-
-
-def _is_in_active_window(window: tuple[int, int], now: datetime | None = None) -> bool:
-    dt = now or datetime.now()
-    cur = dt.hour * 60 + dt.minute
-    start, end = window
-    if start < end:
-        return start <= cur < end
-    return cur >= start or cur < end
-
-
-def _check_safe_workspace(workspace: Path, allow_broad_root: bool) -> None:
+def _check_safe_workspace(workspace: Path, allow_broad_root: bool, state_root: Path) -> None:
+    """Validate workspace BEFORE creating it. Blocks broad roots exactly and sensitive trees recursively."""
     resolved = workspace.resolve()
     if allow_broad_root:
         return
 
     home = Path.home().resolve()
-    blocked_exact = {
-        resolved.anchor and Path(resolved.anchor).resolve(),
-        home,
+    blocked_exact: set[Path] = {home}
+    if resolved.anchor:
+        blocked_exact.add(Path(resolved.anchor).resolve())
+
+    blocked_subtrees: list[Path] = [
         (home / ".ssh").resolve(),
         (home / ".aws").resolve(),
         (home / ".gemini").resolve(),
         (home / ".local-mcp-bridge").resolve(),
-    }
+        state_root.resolve(),
+    ]
+
     if IS_WINDOWS:
-        win_dir = Path(os.environ.get("WINDIR", r"C:\Windows")).resolve()
-        blocked_exact.add(win_dir)
         blocked_exact.add(Path(r"C:\Users").resolve())
+        win_dir = Path(os.environ.get("WINDIR", r"C:\Windows")).resolve()
+        blocked_subtrees.append(win_dir)
     else:
-        blocked_exact.update({Path("/").resolve(), Path("/etc").resolve(), Path("/Users").resolve(), Path("/home").resolve()})
+        blocked_exact.update({Path("/").resolve(), Path("/Users").resolve(), Path("/home").resolve()})
+        blocked_subtrees.append(Path("/etc").resolve())
 
     if resolved in blocked_exact:
         raise ValueError(
-            f"安全拦截：拒绝将敏感目录或根目录作为工作区暴露 ({resolved})。"
+            f"安全拦截：拒绝将宽泛根目录或主目录作为工作区暴露 ({resolved})。"
             "请指定专用的子文件夹，或在确认风险后显式传入 --allow-broad-root。"
         )
+
+    for forbidden in blocked_subtrees:
+        if resolved == forbidden or resolved.is_relative_to(forbidden):
+            raise ValueError(
+                f"安全拦截：拒绝将敏感目录或其子目录作为工作区暴露 ({resolved} 位于 {forbidden} 内)。"
+                "请指定独立的工作文件夹，或在确认风险后显式传入 --allow-broad-root。"
+            )
 
 
 def _is_port_free(host: str, port: int) -> bool:
@@ -244,7 +244,10 @@ def _is_pid_alive(pid: int | None) -> bool:
             text=True,
             check=False,
         )
-        return f'"{pid}"' in res.stdout
+        for row in csv.reader(io.StringIO(res.stdout)):
+            if len(row) >= 2 and row[1].strip() == str(pid):
+                return True
+        return False
     try:
         os.kill(pid, 0)
         return True
@@ -252,29 +255,11 @@ def _is_pid_alive(pid: int | None) -> bool:
         return False
 
 
-def _kill_pid(pid: int | None) -> None:
-    if not pid or pid <= 0:
-        return
-    if IS_WINDOWS:
-        subprocess.run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    else:
-        try:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-        except OSError:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-
-
 def _spawn_detached(cmd: list[str], log_path: Path, env: dict[str, str] | None = None) -> int:
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    restrict_dir_mode(log_path.parent)
     log_fh = log_path.open("w", encoding="utf-8", errors="replace")
+    restrict_file_mode(log_path)
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": log_fh,
@@ -391,10 +376,10 @@ def _start_tunnel_cloudflared(port: int, log_path: Path) -> tuple[int, str]:
     while time.time() < deadline:
         text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
         if "status 429" in text or "Tunnelstore request failed" in text:
-            _kill_pid(pid)
+            kill_pid(pid)
             raise RuntimeError("trycloudflare.com 返回 429 限流（常见于共享代理 IP），已立即跳过以避免重试风暴")
         if "precheck complete hard_fail=true" in text:
-            _kill_pid(pid)
+            kill_pid(pid)
             raise RuntimeError("cloudflared 连通性预检失败（TCP/UDP 7844 端口不可达，常见于代理/TUN 拦截），已立即降级")
         if not found_host:
             match = TRYCF_URL_RE.search(text)
@@ -405,7 +390,7 @@ def _start_tunnel_cloudflared(port: int, log_path: Path) -> tuple[int, str]:
         if not _is_pid_alive(pid):
             raise RuntimeError(f"cloudflared 提前退出: {text.strip()[-400:]}")
         time.sleep(0.4)
-    _kill_pid(pid)
+    kill_pid(pid)
     if found_host:
         raise RuntimeError(f"cloudflared 已分配域名 ({found_host}) 但边缘隧道连接未能注册（7844 端口超时）")
     raise RuntimeError("等待 cloudflared 分配公网域名超时")
@@ -442,7 +427,7 @@ def _start_tunnel_lhr(port: int, log_path: Path) -> tuple[int, str]:
         if not _is_pid_alive(pid):
             raise RuntimeError(f"localhost.run SSH 隧道退出: {text.strip()[-400:]}")
         time.sleep(0.4)
-    _kill_pid(pid)
+    kill_pid(pid)
     raise RuntimeError("等待 localhost.run 分配公网域名超时")
 
 
@@ -472,7 +457,7 @@ def _start_tunnel_named(
     while time.time() < deadline:
         text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
         if "precheck complete hard_fail=true" in text:
-            _kill_pid(pid)
+            kill_pid(pid)
             raise RuntimeError("Cloudflare Named Tunnel 预检失败（TCP/UDP 7844 端口不可达，请在代理中放行 *.argotunnel.com:7844）")
         if "Registered tunnel connection" in text:
             return pid, host
@@ -484,7 +469,7 @@ def _start_tunnel_named(
     raise RuntimeError("Named Tunnel 启动超时")
 
 
-def _start_tunnel_tailscale(port: int, log_path: Path) -> tuple[int | None, str]:
+def _start_tunnel_tailscale(port: int, https_port: int, log_path: Path) -> tuple[int | None, str]:
     ts = _find_tailscale()
     if not ts:
         raise RuntimeError(
@@ -503,7 +488,9 @@ def _start_tunnel_tailscale(port: int, log_path: Path) -> tuple[int | None, str]
             pass
 
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    restrict_dir_mode(log_path.parent)
     log_fh = log_path.open("w", encoding="utf-8", errors="replace")
+    restrict_file_mode(log_path)
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": log_fh,
@@ -512,7 +499,7 @@ def _start_tunnel_tailscale(port: int, log_path: Path) -> tuple[int | None, str]
     }
     if IS_WINDOWS:
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-    proc = subprocess.Popen([ts, "funnel", "--bg", str(port)], **kwargs)
+    proc = subprocess.Popen([ts, "funnel", "--bg", f"--https={https_port}", str(port)], **kwargs)
     log_fh.close()
 
     deadline = time.time() + 12.0
@@ -520,7 +507,7 @@ def _start_tunnel_tailscale(port: int, log_path: Path) -> tuple[int | None, str]
         while time.time() < deadline:
             text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
             if "login.tailscale.com" in text:
-                _kill_pid(proc.pid)
+                kill_pid(proc.pid)
                 raise RuntimeError(
                     "Tailscale Funnel 尚未在你的 Tailnet 启用，请先在浏览器打开以下链接点击启用，然后重试：\n"
                     + text.strip()
@@ -534,15 +521,16 @@ def _start_tunnel_tailscale(port: int, log_path: Path) -> tuple[int | None, str]
                     status_res = subprocess.run([ts, "funnel", "status"], capture_output=True, text=True, check=False)
                     match = TS_URL_RE.search((status_res.stdout or "") + "\n" + (status_res.stderr or ""))
                 if not match:
+                    _disable_tailscale_funnel(https_port)
                     raise RuntimeError(f"tailscale funnel 已启动，但未能解析 *.ts.net 公网域名。\n输出: {text.strip()[:400]}")
                 return None, match.group(1)
             time.sleep(0.35)
         text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
-        _kill_pid(proc.pid)
+        kill_pid(proc.pid)
         raise RuntimeError(f"tailscale funnel 启动超时（可能在等待后台授权）。\n输出:\n{text.strip()[:500]}")
     finally:
         if proc.poll() is None:
-            _kill_pid(proc.pid)
+            kill_pid(proc.pid)
 
 
 def _start_tunnel_vps(
@@ -555,10 +543,13 @@ def _start_tunnel_vps(
 ) -> tuple[int | None, str]:
     host = _validate_https_host(public_domain or "", "--public-url")
     if not vps_ssh:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        restrict_dir_mode(log_path.parent)
         log_path.write_text(
             f"External VPS/frp/Caddy reverse proxy mode -> https://{host} -> 127.0.0.1:{port}\n",
             encoding="utf-8",
         )
+        restrict_file_mode(log_path)
         return None, host
 
     safe_target = _validate_ssh_target(vps_ssh)
@@ -612,9 +603,9 @@ def _resolve_secret_path(
         sp = _validate_secret_path_value(explicit_path)
         if stable_provider:
             sdir.mkdir(parents=True, exist_ok=True)
+            restrict_dir_mode(sdir)
             secret_file.write_text(sp, encoding="utf-8")
-            if not IS_WINDOWS:
-                os.chmod(secret_file, 0o600)
+            restrict_file_mode(secret_file)
             return sp, True
         return sp, False
 
@@ -626,9 +617,9 @@ def _resolve_secret_path(
     sp = f"/mcp-{secrets.token_urlsafe(16)}"
     if stable_provider:
         sdir.mkdir(parents=True, exist_ok=True)
+        restrict_dir_mode(sdir)
         secret_file.write_text(sp, encoding="utf-8")
-        if not IS_WINDOWS:
-            os.chmod(secret_file, 0o600)
+        restrict_file_mode(secret_file)
         return sp, True
     return sp, False
 
@@ -648,14 +639,12 @@ def _stop_instance(sdir: Path) -> dict[str, Any]:
     if not state:
         return {"stopped": False, "message": "未发现运行中的实例"}
 
-    _kill_pid(state.get("tunnel_pid"))
-    _kill_pid(state.get("server_pid"))
+    kill_pid(state.get("tunnel_pid"))
+    kill_pid(state.get("server_pid"))
 
     if state.get("provider") == "tailscale":
-        ts = _find_tailscale()
-        if ts:
-            subprocess.run([ts, "funnel", "--https=443", "off"], capture_output=True, text=True, check=False)
-            subprocess.run([ts, "funnel", "reset"], capture_output=True, text=True, check=False)
+        ts_https_port = int(state.get("tailscale_https_port", 443))
+        _disable_tailscale_funnel(ts_https_port)
 
     sf = sdir / "state.json"
     if sf.exists():
@@ -754,7 +743,8 @@ def cmd_stop(args: argparse.Namespace) -> int:
 
 
 def cmd_up(args: argparse.Namespace) -> int:
-    sdir = _state_dir(Path(args.state_root), args.name)
+    state_root = Path(args.state_root).expanduser().resolve()
+    sdir = _state_dir(state_root, args.name)
     existing = _load_state(sdir)
     if existing and (_is_pid_alive(existing.get("server_pid")) or _is_pid_alive(existing.get("tunnel_pid"))):
         if args.replace:
@@ -770,16 +760,35 @@ def cmd_up(args: argparse.Namespace) -> int:
 
     permissions, tools_csv = _validate_permissions_and_tools(args.permissions, args.tools)
     active_window_raw = args.active_window.strip()
-    active_window = _parse_active_window(active_window_raw)
+    active_window = parse_active_window(active_window_raw)
 
-    if active_window is not None and not _is_in_active_window(active_window):
+    # Security check MUST happen BEFORE workspace.mkdir() so blocked paths are never created.
+    workspace = Path(args.workspace).expanduser().resolve()
+    _check_safe_workspace(workspace, allow_broad_root=args.allow_broad_root, state_root=state_root)
+
+    provider_req = args.provider.lower()
+    has_cf_token = bool((os.getenv("CLOUDFLARE_TUNNEL_TOKEN") or os.getenv("TUNNEL_TOKEN") or "").strip())
+    fixed_port_required = (provider_req == "named" and has_cf_token) or (
+        provider_req == "vps" and not args.vps_ssh.strip()
+    )
+    if fixed_port_required:
+        if args.port <= 0 or not _is_port_free("127.0.0.1", args.port):
+            raise RuntimeError(
+                f"端口 127.0.0.1:{args.port} 已被占用。在当前模式（named Token 或 vps 外部反代）下禁止静默顺延端口，"
+                "以免与远端反代配置错配；请释放该端口或显式指定与远端一致的 --port。"
+            )
+        port = args.port
+    else:
+        port = _pick_free_port(args.port)
+
+    if active_window is not None and not is_in_active_window(active_window):
         if args.wait_for_window:
             print(
                 f"[*] 当前时间 ({datetime.now().strftime('%H:%M')}) 未到开启时段 ({active_window_raw})，等待进入时段后自动启动...",
                 file=sys.stderr,
                 flush=True,
             )
-            while not _is_in_active_window(active_window):
+            while not is_in_active_window(active_window):
                 time.sleep(15.0)
         else:
             raise RuntimeError(
@@ -787,12 +796,8 @@ def cmd_up(args: argparse.Namespace) -> int:
                 "如需自动等待到点启动，请加上 --wait-for-window --foreground。"
             )
 
-    workspace = Path(args.workspace).expanduser().resolve()
     workspace.mkdir(parents=True, exist_ok=True)
-    _check_safe_workspace(workspace, allow_broad_root=args.allow_broad_root)
 
-    port = _pick_free_port(args.port)
-    provider_req = args.provider.lower()
     secret_path, secret_persisted = _resolve_secret_path(
         sdir,
         args.secret_path,
@@ -811,7 +816,6 @@ def cmd_up(args: argparse.Namespace) -> int:
             "MCP_HOST": "127.0.0.1",
             "MCP_PORT": str(port),
             "MCP_SERVER_NAME": args.server_name,
-            "MCP_PROFILE": args.profile,
             "MCP_PERMISSIONS": permissions,
             "MCP_TOOLS": tools_csv,
             "MCP_HARD_DELETE": "1" if args.hard_delete else "0",
@@ -826,6 +830,7 @@ def cmd_up(args: argparse.Namespace) -> int:
         ts_exe = _find_tailscale()
         if ts_exe:
             env["MCP_TTL_TAILSCALE_BIN"] = ts_exe
+            env["MCP_TTL_TAILSCALE_HTTPS_PORT"] = str(args.tailscale_https_port)
     if args.allowed_exts:
         env["MCP_ALLOWED_EXTS"] = args.allowed_exts
 
@@ -835,12 +840,12 @@ def cmd_up(args: argparse.Namespace) -> int:
     try:
         local_tools = _wait_for_local_server(port, local_url, server_pid, server_log)
     except Exception:
-        _kill_pid(server_pid)
+        kill_pid(server_pid)
         raise
 
     if provider_req == "auto":
         chain: list[str] = []
-        if args.named_url and (args.named_tunnel or os.getenv("CLOUDFLARE_TUNNEL_TOKEN") or os.getenv("TUNNEL_TOKEN")):
+        if args.named_url and (args.named_tunnel or has_cf_token):
             chain.append("named")
         chain.extend(["cloudflared", "lhr"])
     elif provider_req == "local":
@@ -858,11 +863,13 @@ def cmd_up(args: argparse.Namespace) -> int:
         for idx, prov in enumerate(chain):
             tlog = sdir / f"tunnel_{idx}_{prov}.log"
             tpid: int | None = None
+            tailscale_activated = False
             try:
                 if prov == "named":
                     tpid, host = _start_tunnel_named(port, tlog, args.named_tunnel, args.named_url)
                 elif prov == "tailscale":
-                    tpid, host = _start_tunnel_tailscale(port, tlog)
+                    tpid, host = _start_tunnel_tailscale(port, args.tailscale_https_port, tlog)
+                    tailscale_activated = True
                 elif prov == "vps":
                     tpid, host = _start_tunnel_vps(
                         port,
@@ -891,11 +898,13 @@ def cmd_up(args: argparse.Namespace) -> int:
                 attempts.append({"provider": prov, "status": "ok", "url": candidate_url})
                 break
             except Exception as exc:
-                _kill_pid(tpid)
+                kill_pid(tpid)
+                if tailscale_activated:
+                    _disable_tailscale_funnel(args.tailscale_https_port)
                 attempts.append({"provider": prov, "status": "failed", "reason": str(exc)})
 
         if not public_url:
-            _kill_pid(server_pid)
+            kill_pid(server_pid)
             raise RuntimeError(
                 "所有公网隧道均启动或端到端校验失败：\n" + json.dumps(attempts, ensure_ascii=False, indent=2)
             )
@@ -910,7 +919,6 @@ def cmd_up(args: argparse.Namespace) -> int:
         "name": args.name,
         "workspace": str(workspace),
         "permissions": permissions,
-        "profile": args.profile,
         "server_name": args.server_name,
         "port": port,
         "secret_path": secret_path,
@@ -918,6 +926,7 @@ def cmd_up(args: argparse.Namespace) -> int:
         "local_url": local_url,
         "public_url": public_url,
         "provider": active_provider,
+        "tailscale_https_port": args.tailscale_https_port if active_provider == "tailscale" else None,
         "tools": local_tools,
         "server_pid": server_pid,
         "tunnel_pid": tunnel_pid,
@@ -933,7 +942,9 @@ def cmd_up(args: argparse.Namespace) -> int:
         "tunnel_log": tunnel_log,
     }
     sdir.mkdir(parents=True, exist_ok=True)
+    restrict_dir_mode(sdir)
     state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    restrict_file_mode(state_file)
 
     if args.json:
         print(json.dumps(state, ensure_ascii=False, indent=2), flush=True)
@@ -963,6 +974,13 @@ def cmd_up(args: argparse.Namespace) -> int:
         print("=" * 64, flush=True)
 
     if args.foreground:
+        def _handle_term(signum: int, _frame: Any) -> None:
+            raise SystemExit(0)
+
+        signal.signal(signal.SIGTERM, _handle_term)
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, _handle_term)
+
         try:
             while True:
                 if not _is_pid_alive(server_pid):
@@ -970,7 +988,7 @@ def cmd_up(args: argparse.Namespace) -> int:
                 if tunnel_pid and not _is_pid_alive(tunnel_pid):
                     break
                 time.sleep(2.0)
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, SystemExit):
             pass
         finally:
             _stop_instance(sdir)
@@ -994,7 +1012,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument(
         "--permissions",
         default="r",
-        help="开放权限组合：r（只读，默认）、rw（读写）、rwd（读写删）",
+        help="开放权限组合：r（只读，默认含 list_files/read_file/search_text）、rw（读写）、rwd（读写删）",
     )
     p_up.add_argument(
         "--tools",
@@ -1008,8 +1026,14 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "tailscale", "named", "vps", "cloudflared", "lhr", "local"],
         help="公网隧道策略（固定地址推荐: tailscale / named / vps；临时降级: auto / cloudflared / lhr）",
     )
-    p_up.add_argument("--port", type=int, default=8000, help="首选本地监听端口（冲突自动顺延）")
-    p_up.add_argument("--profile", default="readonly", choices=["readonly", "readonly-search"], help="只读预设（兼容参数）")
+    p_up.add_argument("--port", type=int, default=8000, help="首选本地监听端口（named Token / vps 无 SSH 模式严格要求端口可用）")
+    p_up.add_argument(
+        "--tailscale-https-port",
+        type=int,
+        default=443,
+        choices=[443, 8443, 10000],
+        help="Tailscale Funnel 对外 HTTPS 端口（默认 443，多实例时可改 8443 / 10000 隔离）",
+    )
     p_up.add_argument("--server-name", default="LocalWorkspace", help="MCP Server 展示名")
     p_up.add_argument("--secret-path", default="", help="自定义端点路径（固定域名模式默认自动保存并复用本地随机路径）")
     p_up.add_argument("--rotate-secret", action="store_true", help="强制轮换并生成新的高强度随机端点路径（旧链接立即失效）")
