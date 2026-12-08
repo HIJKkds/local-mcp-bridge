@@ -1,0 +1,21 @@
+# Python / Virtualenvs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local runtime state & secrets (never commit)
+.env
+.env.*
+secret.txt
+state.json
+*.log
+mcp_workspace/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
