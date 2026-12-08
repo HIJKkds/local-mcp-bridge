@@ -1,117 +1,126 @@
 # local-mcp-bridge
 
-> 一个轻量、安全、面向 AI Agent 一键编排的本地 **FastMCP（Streamable HTTP）** 桥接微 Skill 与控制器——帮助用户以最少操作将本地受限文件夹安全暴露为固定公网 HTTPS 端点，接入 **Gemini 网页版自定义连接器** 或其他云端 MCP 客户端。
-
-## 为什么做这个项目？
-
-把本地 MCP Server 接入云端 AI（如 `gemini.google.com` 自定义连接器）常见 4 个痛点：
-1. 临时免费隧道（如 `trycloudflare.com` / `localhost.run`）容易遇到 429 限流、端口拦截或几分钟轮换域名导致断连。
-2. 开两个终端手动复制拼接路径、无端到端握手校验，容易填错或撞上 404/插页。
-3. 直接暴露本地目录容易忘记目录穿越防护、隐藏敏感文件（`.env` / `.git`）隔离或裸奔 `/mcp` 端点。
-4. 用完忘记关进程，导致本地服务长期暴露在公网。
-
-`local-mcp-bridge` 把整套流程收口为一个零全局污染的微 Skill（`SKILL.md` + 2 个 PEP 723 单文件 Python 脚本），让 Agent 自动完成环境探测、安装、启动、本地沙盒自检、公网 HTTPS 握手校验与自动停服。
+将本地受限工作区以 **FastMCP（Streamable HTTP）** 安全暴露为固定公网 HTTPS 端点（适用于 Gemini 网页版自定义连接器等云端 MCP 客户端），内置目录沙盒、隐藏文件隔离、随机路径与超时自动关闭。
 
 ---
 
-## 目录结构
+## 一、作为 Agent Skill 安装
 
-```text
-local-mcp-bridge/
-├── .agents/
-│   └── skills/
-│       └── local-mcp-bridge/
-│           ├── SKILL.md           # Agent 触发规范、安全红线与 3 种固定地址全路径引导
-│           └── scripts/
-│               ├── mcpctl.py      # 统一生命周期控制器（doctor / up / status / stop）
-│               └── server.py      # 安全加固版 FastMCP Streamable HTTP 服务端
-├── .gitignore
-├── LICENSE
-└── README.md
-```
+1. **工作区方式**：克隆本仓库并在 Antigravity / Codex / Gemini CLI 中直接打开，`.agents/skills/local-mcp-bridge` 会自动加载。
+2. **全局安装**：将 `.agents/skills/local-mcp-bridge` 复制到 `~/.gemini/config/skills/local-mcp-bridge`（或 `~/.agents/skills/local-mcp-bridge`）。
+3. **直接使用**：对 Agent 说“帮我一键搭建本地 MCP Server 接入 Gemini”，按提示选择工作区、权限、工具、时段与公网方案即可。
 
 ---
 
-## 核心安全特性
+## 二、手动操作步骤
 
-- **严格目录沙盒**：拦截 `../`、绝对路径、符号链接逃逸与敏感根目录（`/`、`C:\`、主目录、`.ssh`、`.aws`、`.gemini`），默认屏蔽 `.env` / `.git` 等隐藏文件与目录。
-- **最小权限默认**：默认 `readonly` 预设仅开放 `list_files`、`read_file`（纯文本后缀白名单 + 1MB 单文件上限）；可选 `readonly-search` 增加只读 `search_text`。不开放任何 Shell 执行工具。
-- **高强度隐藏端点 + 本地私有复用**：强制拒绝裸 `/mcp` 短路径；固定域名模式自动生成随机 `/mcp-<token>` 并仅保存在本机 `~/.local-mcp-bridge/<name>/secret.txt`，下次重启自动恢复同一 URL（传 `--rotate-secret` 可一键作废旧链接并轮换新路径）。
-- **空闲自动终止（默认开启，可关闭）**：纯 ASGI 中间件仅在命中精确 `secret_path` 时刷新活跃时间（公网扫描器探测 `/` 或 `/robots.txt` 不会重置计时器）。默认连续 **30 分钟无有效访问** 自动停服并同步关闭隧道 / Tailscale Funnel；传 `--idle-timeout 0` 可关闭该功能。
-- **零凭据命令行泄露**：Cloudflare Tunnel Token 通过 `TUNNEL_TOKEN` 环境变量注入；VPS 模式强制 `https://` 且 SSH 反向转发仅绑定 VPS 本机 `127.0.0.1`（防参数注入、禁明文密码）。
+前置依赖：Python 3.10+、`uv`（首次运行自动按 PEP 723 安装 `fastmcp`）。
 
----
-
-## 3 种固定公网地址方案
-
-Agent 会在启动前自动检查环境并引导用户从中选择最合适的一种：
-
-| 方案 | 适用人群 | 特点 |
-| :--- | :--- | :--- |
-| **1. Tailscale Funnel**（`--provider tailscale`） | **无自有域名首选** | 免费永久固定 `https://<device>.<tailnet>.ts.net`，零插页、不限速、不轮换，只需 1~2 次网页点击 |
-| **2. Cloudflare Named Tunnel**（`--provider named`） | **有 Cloudflare 托管域名首选** | 工业级稳定，不走 `trycloudflare.com` 免费池，支持 Token 零本地登录与 Cloudflare Access |
-| **3. 自有 VPS + Caddy / frp / SSH**（`--provider vps`） | **已有云服务器用户** | 完全自主可控，内置回环 SSH 反向隧道或对接已有 `frpc`，附 4 行 Caddyfile 自动 HTTPS |
-
-> 仅在明确只需 5 分钟临时体验时，才使用 `--provider auto` 临时降级链。
-
----
-
-## 安装为 Agent Skill
-
-### 方式 A：直接作为工作区使用
-克隆本仓库并在 Antigravity / Codex / Gemini CLI 中打开，`.agents/skills/local-mcp-bridge` 会被自动发现。
-
-### 方式 B：安装为全局 Skill
-将 `.agents/skills/local-mcp-bridge` 目录复制到全局 skills 目录：
-- Antigravity：`~/.gemini/config/skills/local-mcp-bridge`
-- 通用 Agent：`~/.agents/skills/local-mcp-bridge`
-
-安装后直接对 Agent 说：“**帮我一键搭建一个安全的本地 MCP Server 接入 Gemini**”即可。
-
----
-
-## 手动 CLI 用法
-
-需要 Python 3.10+ 与 `uv`（自动按 PEP 723 安装 `fastmcp>=2.0`，无需手动配置虚拟环境）：
+### 1. 检查本机环境与可用工具
 
 ```bash
-# 1. 检查本机环境与可用隧道工具
+# 检查 Python / uv / tailscale / cloudflared / ssh 状态
 uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py doctor
 
-# 2. 方案 1：Tailscale Funnel（默认 30 分钟无访问自动关闭）
+# 查看所有可选工具及所需权限
+uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py tools
+```
+
+### 2. 启动服务（3 种固定公网方案任选其一）
+
+#### 方案 A：Tailscale Funnel（无自有域名推荐，免费固定 `*.ts.net`）
+
+1. 安装并登录 Tailscale（Windows: `winget install --id Tailscale.Tailscale --exact`；macOS: `brew install --cask tailscale`）。
+2. 启动桥接（首次未开 Funnel 时，按终端提示点击 Tailscale 官方启用链接后重跑即可）：
+   ```bash
+   uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py up \
+     --workspace "/path/to/workspace" \
+     --provider tailscale
+   ```
+
+#### 方案 B：Cloudflare Named Tunnel（有 Cloudflare 托管域名推荐）
+
+1. 安装 `cloudflared`（Windows: `winget install --id Cloudflare.cloudflared --exact`；macOS: `brew install cloudflared`）。
+2. 在 Cloudflare Zero Trust 创建隧道，将 `mcp.example.com` 指向 `http://127.0.0.1:8000`，并在当前终端设置环境变量 `CLOUDFLARE_TUNNEL_TOKEN`。
+3. 启动桥接：
+   ```bash
+   uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py up \
+     --workspace "/path/to/workspace" \
+     --provider named \
+     --named-url "https://mcp.example.com"
+   ```
+   *(若使用本地 `cloudflared tunnel login` 创建的隧道，改传 `--named-tunnel <Tunnel名称>`。)*
+
+#### 方案 C：自有 VPS + Caddy / frp / SSH 反向隧道
+
+1. 在 VPS 上用 Caddy 反代回环端口（自动签发 HTTPS 证书）：
+   ```caddyfile
+   mcp.example.com {
+       reverse_proxy 127.0.0.1:8000
+   }
+   ```
+2. 启动桥接（内置 SSH 反向隧道；若已用 `frpc` 转发可省略 `--vps-ssh`）：
+   ```bash
+   uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py up \
+     --workspace "/path/to/workspace" \
+     --provider vps \
+     --public-url "https://mcp.example.com" \
+     --vps-ssh "user@your-vps.example.com" \
+     --vps-remote-port 8000
+   ```
+
+### 3. 接入 Gemini 网页版
+
+1. 复制终端输出的 `public_url`（末尾不要加 `/`）。
+2. 打开 `gemini.google.com` → **自定义（Customize）→ 连接器（Connectors）→ + 自定义**（部分账号在 **设置 → 已关联的应用**），粘贴 URL 保存。
+3. 确认已开启账号的 **活动记录 / History**，工具权限建议保持 **始终询问（Always ask）**。
+
+> 固定方案会自动将随机路径保存在本机 `~/.local-mcp-bridge/<name>/secret.txt`，下次运行 `up` 自动恢复相同链接，无需重新配置 Gemini。
+
+---
+
+## 三、常用可选参数说明
+
+| 功能 | 参数 | 默认值 | 示例 |
+| :--- | :--- | :--- | :--- |
+| 指定工作区 | `--workspace` | 必填 | `--workspace "/path/to/workspace"` |
+| 指定权限（读写删） | `--permissions` | `r`（只读） | `--permissions r` / `rw` / `rwd` |
+| 指定工具白名单 | `--tools` | 按权限自动启用 | `--tools list_files,read_file,write_file` |
+| 永久删除（默认软删到 `.mcp_trash`） | `--hard-delete` | 关闭 | `--permissions rwd --hard-delete` |
+| 指定开启时段 | `--active-window` | 不限 | `--active-window "09:00-22:00"`（支持跨夜 `22:00-06:00`） |
+| 未到时段自动等待启动 | `--wait-for-window` | 关闭 | `--active-window "09:00-22:00" --wait-for-window --foreground` |
+| 最长自动运行时间 | `--ttl` | `240` 分钟 | `--ttl 120`（`0` 表示关闭） |
+| 多久无访问自动终止 | `--idle-timeout` | `30` 分钟 | `--idle-timeout 15`（`0` 表示关闭） |
+| 多久无编辑自动终止 | `--idle-edit-timeout` | `0`（关闭） | `--idle-edit-timeout 30`（监测写调用与文件修改） |
+| 轮换随机路径（作废旧链接） | `--rotate-secret` | 关闭 | `--rotate-secret --replace` |
+| 独立多实例隔离 | `--name` | `default` | `mcpctl.py --name projA up ...` |
+
+### 综合示例
+
+```bash
+# 开放读写删权限、仅启用 4 个指定工具、限定 09:00-22:00 开启、20 分钟无编辑或 30 分钟无访问自动停服
 uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py up \
-  --workspace "/path/to/isolated_workspace" \
+  --workspace "/path/to/workspace" \
   --provider tailscale \
-  --idle-timeout 30
-
-# 2. 方案 2：Cloudflare Named Tunnel（请先在环境变量设置 CLOUDFLARE_TUNNEL_TOKEN）
-uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py up \
-  --workspace "/path/to/isolated_workspace" \
-  --provider named \
-  --named-url "https://mcp.example.com" \
-  --idle-timeout 30
-
-# 2. 方案 3：自有 VPS + 内置 SSH 反向隧道（VPS 侧 Caddy 反代 127.0.0.1:8000）
-uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py up \
-  --workspace "/path/to/isolated_workspace" \
-  --provider vps \
-  --public-url "https://mcp.example.com" \
-  --vps-ssh "user@your-vps.example.com" \
-  --idle-timeout 30
-
-# 可选：关闭空闲自动终止
-uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py up \
-  --workspace "/path/to/isolated_workspace" \
-  --provider tailscale \
-  --idle-timeout 0 --ttl 0
-
-# 查看状态 / 轮换随机路径 / 一键关闭
-uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py status
-uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py up --workspace "/path/to/isolated_workspace" --provider tailscale --rotate-secret --replace
-uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py stop
+  --permissions rwd \
+  --tools list_files,read_file,write_file,delete_file \
+  --active-window "09:00-22:00" \
+  --idle-timeout 30 \
+  --idle-edit-timeout 20 \
+  --ttl 240
 ```
 
 ---
+
+## 四、状态查询与关闭
+
+```bash
+# 查看运行状态与当前公网端点
+uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py status
+
+# 一键停止本地服务并关闭隧道 / Tailscale Funnel
+uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py stop
+```
 
 ## License
 

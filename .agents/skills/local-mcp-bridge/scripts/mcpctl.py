@@ -6,13 +6,13 @@
 # ///
 """One-click controller for local-mcp-bridge skill.
 
-Manages local FastMCP server + multi-provider HTTPS tunnel with:
+Supports:
+- Custom isolated workspace (--workspace)
+- Granular permissions (--permissions r|rw|rwd) & safe soft-delete (--hard-delete opt-in)
+- Exact tool allowlist (--tools list_files,read_file,...) & tool catalog (tools subcommand)
+- Active time window (--active-window HH:MM-HH:MM, optional --wait-for-window)
+- Auto-shutdown timers: --idle-timeout (no access), --idle-edit-timeout (no edits), --ttl (max runtime)
 - 3 stable public-URL options: Tailscale Funnel, Cloudflare Named Tunnel, Own VPS
-- Optional temporary fallback (auto: cloudflared quick -> localhost.run)
-- Strict input validation (HTTPS-only URLs, anti-flag-injection, broad-root guard, secret-path strength)
-- Local private secret persistence (outside skill & workspace) with --rotate-secret support
-- Idle auto-shutdown (--idle-timeout, default 30m, 0=disabled) + max TTL (--ttl, default 240m, 0=disabled)
-- Local sandbox verification + public E2E MCP handshake verification + clean full teardown
 """
 
 from __future__ import annotations
@@ -46,6 +46,16 @@ TS_URL_RE = re.compile(r"https://([a-z0-9.-]+\.ts\.net)")
 LHR_DOMAIN_RE = re.compile(r"https://([a-z0-9-]+\.(?:app\.)?lhr\.life)")
 SAFE_SSH_TARGET_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$|^[A-Za-z0-9.-]+$")
 SAFE_TUNNEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+TOOL_CATALOG: dict[str, dict[str, str]] = {
+    "list_files": {"permission": "r", "description": "列出工作区子目录下的文件和文件夹"},
+    "read_file": {"permission": "r", "description": "读取白名单后缀的纯文本文件（<=1MB）"},
+    "search_text": {"permission": "r", "description": "在白名单纯文本文件中按关键词搜索"},
+    "write_file": {"permission": "w", "description": "创建或覆写工作区内的纯文本文件"},
+    "append_file": {"permission": "w", "description": "向工作区内的纯文本文件末尾追加内容"},
+    "make_dir": {"permission": "w", "description": "在工作区内创建子目录"},
+    "delete_file": {"permission": "d", "description": "安全删除单个文件（默认移入 .mcp_trash 回收目录）"},
+}
 
 
 def _now_iso() -> str:
@@ -118,6 +128,60 @@ def _validate_secret_path_value(sp: str) -> str:
     if val in {"", "/", "/mcp"} or len(val) < 12 or any(ch.isspace() for ch in val):
         raise ValueError("安全拦截：--secret-path 禁止使用默认 /mcp 或过短路径（至少 12 位且不含空白字符）")
     return val
+
+
+def _validate_permissions_and_tools(permissions_raw: str, tools_raw: str) -> tuple[str, str]:
+    cleaned = permissions_raw.strip().lower() or "r"
+    invalid = set(cleaned) - {"r", "w", "d"}
+    if invalid:
+        raise ValueError(f"非法的 --permissions 值: {permissions_raw}（仅允许 r/w/d 组合，如 r、rw、rwd）")
+    perms_set = set(cleaned)
+    canonical_perms = "".join(ch for ch in ("r", "w", "d") if ch in perms_set)
+
+    if not tools_raw.strip():
+        return canonical_perms, ""
+
+    requested = [t.strip() for t in tools_raw.split(",") if t.strip()]
+    unknown = [t for t in requested if t not in TOOL_CATALOG]
+    if unknown:
+        raise ValueError(f"未知的工具名称: {', '.join(unknown)}（可用 `mcpctl.py tools` 查看全部可选工具）")
+    for tool_name in requested:
+        req_perm = TOOL_CATALOG[tool_name]["permission"]
+        if req_perm not in perms_set:
+            raise ValueError(
+                f"安全拦截：工具 '{tool_name}' 需要 '{req_perm}' 权限，但当前 --permissions 仅为 '{canonical_perms}'"
+            )
+    return canonical_perms, ",".join(dict.fromkeys(requested))
+
+
+def _parse_active_window(raw: str) -> tuple[int, int] | None:
+    val = raw.strip()
+    if not val:
+        return None
+    parts = val.split("-")
+    if len(parts) != 2:
+        raise ValueError(f"无效的 --active-window 格式: {val}（应为 HH:MM-HH:MM，如 09:00-22:00）")
+    mins: list[int] = []
+    for part in parts:
+        hm = part.strip().split(":")
+        if len(hm) != 2:
+            raise ValueError(f"无效的时间格式: {part}（应为 HH:MM）")
+        h, m = int(hm[0]), int(hm[1])
+        if not (0 <= h <= 23 and 0 <= m <= 59):
+            raise ValueError(f"时间超出范围: {part}")
+        mins.append(h * 60 + m)
+    if mins[0] == mins[1]:
+        raise ValueError("--active-window 开始与结束时间不能相同")
+    return mins[0], mins[1]
+
+
+def _is_in_active_window(window: tuple[int, int], now: datetime | None = None) -> bool:
+    dt = now or datetime.now()
+    cur = dt.hour * 60 + dt.minute
+    start, end = window
+    if start < end:
+        return start <= cur < end
+    return cur >= start or cur < end
 
 
 def _check_safe_workspace(workspace: Path, allow_broad_root: bool) -> None:
@@ -236,14 +300,32 @@ async def _verify_mcp_endpoint(url: str, check_sandbox: bool = False) -> list[st
         if not tool_names:
             raise RuntimeError("端点连接成功，但未发现任何 MCP 工具")
         if check_sandbox:
-            blocked = False
-            try:
-                await client.call_tool("list_files", {"sub_dir": ".."})
-            except Exception as exc:
-                if "安全拦截" in str(exc):
-                    blocked = True
-            if not blocked:
-                raise RuntimeError("沙盒自检失败：路径穿越测试未被拦截")
+            probe_tool = None
+            probe_args: dict[str, Any] = {}
+            if "list_files" in tool_names:
+                probe_tool, probe_args = "list_files", {"sub_dir": ".."}
+            elif "read_file" in tool_names:
+                probe_tool, probe_args = "read_file", {"file_path": "../secret.txt"}
+            elif "search_text" in tool_names:
+                probe_tool, probe_args = "search_text", {"query": "x", "sub_dir": ".."}
+            elif "delete_file" in tool_names:
+                probe_tool, probe_args = "delete_file", {"file_path": "../secret.txt"}
+            elif "make_dir" in tool_names:
+                probe_tool, probe_args = "make_dir", {"sub_dir": "../escape_dir"}
+            elif "write_file" in tool_names:
+                probe_tool, probe_args = "write_file", {"file_path": "../escape.txt", "content": "x"}
+            elif "append_file" in tool_names:
+                probe_tool, probe_args = "append_file", {"file_path": "../escape.txt", "content": "x"}
+
+            if probe_tool:
+                blocked = False
+                try:
+                    await client.call_tool(probe_tool, probe_args)
+                except Exception as exc:
+                    if "安全拦截" in str(exc):
+                        blocked = True
+                if not blocked:
+                    raise RuntimeError(f"沙盒自检失败：{probe_tool} 路径穿越测试未被拦截")
         return tool_names
 
 
@@ -377,7 +459,6 @@ def _start_tunnel_named(
     token = (os.getenv("CLOUDFLARE_TUNNEL_TOKEN") or os.getenv("TUNNEL_TOKEN") or "").strip()
     env = os.environ.copy()
     if token:
-        # Pass via TUNNEL_TOKEN env var so the secret never leaks in process command lines.
         env["TUNNEL_TOKEN"] = token
         cmd = [cf, "tunnel", "run"]
     elif named_tunnel:
@@ -524,7 +605,6 @@ def _resolve_secret_path(
     provider: str,
     rotate_secret: bool,
 ) -> tuple[str, bool]:
-    """Return (secret_path, persisted). Stable providers persist secret locally outside skill & workspace."""
     secret_file = sdir / "secret.txt"
     stable_provider = provider in {"tailscale", "named", "vps"}
 
@@ -625,6 +705,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_tools(args: argparse.Namespace) -> int:
+    print(json.dumps(TOOL_CATALOG, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     sdir = _state_dir(Path(args.state_root), args.name)
     state = _load_state(sdir)
@@ -680,8 +765,27 @@ def cmd_up(args: argparse.Namespace) -> int:
                 "如需重启请传入 --replace，或先执行 stop。"
             )
 
-    if args.idle_timeout < 0 or args.ttl < 0:
-        raise ValueError("--idle-timeout 和 --ttl 不能为负数（传 0 表示关闭该项自动终止）")
+    if args.idle_timeout < 0 or args.idle_edit_timeout < 0 or args.ttl < 0:
+        raise ValueError("--idle-timeout、--idle-edit-timeout 和 --ttl 不能为负数（传 0 表示关闭）")
+
+    permissions, tools_csv = _validate_permissions_and_tools(args.permissions, args.tools)
+    active_window_raw = args.active_window.strip()
+    active_window = _parse_active_window(active_window_raw)
+
+    if active_window is not None and not _is_in_active_window(active_window):
+        if args.wait_for_window:
+            print(
+                f"[*] 当前时间 ({datetime.now().strftime('%H:%M')}) 未到开启时段 ({active_window_raw})，等待进入时段后自动启动...",
+                file=sys.stderr,
+                flush=True,
+            )
+            while not _is_in_active_window(active_window):
+                time.sleep(15.0)
+        else:
+            raise RuntimeError(
+                f"当前时间 ({datetime.now().strftime('%H:%M')}) 不在指定开启时段 ({active_window_raw}) 内。"
+                "如需自动等待到点启动，请加上 --wait-for-window --foreground。"
+            )
 
     workspace = Path(args.workspace).expanduser().resolve()
     workspace.mkdir(parents=True, exist_ok=True)
@@ -708,7 +812,12 @@ def cmd_up(args: argparse.Namespace) -> int:
             "MCP_PORT": str(port),
             "MCP_SERVER_NAME": args.server_name,
             "MCP_PROFILE": args.profile,
+            "MCP_PERMISSIONS": permissions,
+            "MCP_TOOLS": tools_csv,
+            "MCP_HARD_DELETE": "1" if args.hard_delete else "0",
+            "MCP_ACTIVE_WINDOW": active_window_raw,
             "MCP_IDLE_TIMEOUT_MINUTES": str(args.idle_timeout),
+            "MCP_IDLE_EDIT_TIMEOUT_MINUTES": str(args.idle_edit_timeout),
             "MCP_TTL_MINUTES": str(args.ttl),
             "MCP_STATE_FILE": str(state_file),
         }
@@ -800,6 +909,7 @@ def cmd_up(args: argparse.Namespace) -> int:
     state = {
         "name": args.name,
         "workspace": str(workspace),
+        "permissions": permissions,
         "profile": args.profile,
         "server_name": args.server_name,
         "port": port,
@@ -812,9 +922,12 @@ def cmd_up(args: argparse.Namespace) -> int:
         "server_pid": server_pid,
         "tunnel_pid": tunnel_pid,
         "started_at": _now_iso(),
+        "active_window": active_window_raw or None,
         "idle_timeout_minutes": args.idle_timeout,
+        "idle_edit_timeout_minutes": args.idle_edit_timeout,
         "ttl_minutes": args.ttl,
         "expires_at": expires_at,
+        "hard_delete": bool(args.hard_delete),
         "attempts": attempts,
         "server_log": str(server_log),
         "tunnel_log": tunnel_log,
@@ -826,17 +939,27 @@ def cmd_up(args: argparse.Namespace) -> int:
         print(json.dumps(state, ensure_ascii=False, indent=2), flush=True)
     else:
         print("=" * 64, flush=True)
-        print(f"实例名称:     {state['name']}  (provider={active_provider})", flush=True)
-        print(f"受限工作区:   {state['workspace']}", flush=True)
-        print(f"开放工具:     {', '.join(local_tools)}", flush=True)
-        print(f"本地端点:     {local_url}", flush=True)
+        print(f"实例名称:       {state['name']}  (provider={active_provider})", flush=True)
+        print(f"受限工作区:     {state['workspace']}", flush=True)
+        print(f"权限 / 工具:    {permissions}  ->  {', '.join(local_tools)}", flush=True)
+        print(f"本地端点:       {local_url}", flush=True)
         if public_url:
-            print(f"公网端点:     {public_url}", flush=True)
-            print("              (已通过公网 MCP 端到端握手校验，可直接粘贴到 Gemini 连接器)", flush=True)
-        idle_label = f"{args.idle_timeout} 分钟无访问自动关闭" if args.idle_timeout > 0 else "已关闭"
-        ttl_label = f"{expires_at} (上限 {args.ttl} 分钟)" if expires_at else "已关闭"
-        print(f"空闲自动终止: {idle_label}", flush=True)
-        print(f"最长运行上限: {ttl_label}", flush=True)
+            print(f"公网端点:       {public_url}", flush=True)
+        print(f"允许开启时段:   {active_window_raw or '不限'}", flush=True)
+        print(
+            f"无访问自动终止: {args.idle_timeout} 分钟" if args.idle_timeout > 0 else "无访问自动终止: 已关闭",
+            flush=True,
+        )
+        print(
+            f"无编辑自动终止: {args.idle_edit_timeout} 分钟"
+            if args.idle_edit_timeout > 0
+            else "无编辑自动终止: 已关闭",
+            flush=True,
+        )
+        print(
+            f"最长运行上限:   {expires_at} ({args.ttl} 分钟)" if expires_at else "最长运行上限:   已关闭",
+            flush=True,
+        )
         print("=" * 64, flush=True)
 
     if args.foreground:
@@ -863,8 +986,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="检查本机环境与可用隧道能力")
     p_doc.set_defaults(func=cmd_doctor)
 
+    p_tools = sub.add_parser("tools", help="列出全部可选 MCP 工具及其所需权限")
+    p_tools.set_defaults(func=cmd_tools)
+
     p_up = sub.add_parser("up", help="一键启动本地 MCP Server + 公网隧道并完成双端自检")
     p_up.add_argument("--workspace", required=True, help="受限工作区目录（BASE_DIR）")
+    p_up.add_argument(
+        "--permissions",
+        default="r",
+        help="开放权限组合：r（只读，默认）、rw（读写）、rwd（读写删）",
+    )
+    p_up.add_argument(
+        "--tools",
+        default="",
+        help="精确指定要开放的工具（逗号分隔，如 list_files,read_file,write_file）；留空按权限自动选择",
+    )
+    p_up.add_argument("--hard-delete", action="store_true", help="删除文件时永久删除（默认安全移入 .mcp_trash 回收目录）")
     p_up.add_argument(
         "--provider",
         default="auto",
@@ -872,22 +1009,38 @@ def build_parser() -> argparse.ArgumentParser:
         help="公网隧道策略（固定地址推荐: tailscale / named / vps；临时降级: auto / cloudflared / lhr）",
     )
     p_up.add_argument("--port", type=int, default=8000, help="首选本地监听端口（冲突自动顺延）")
-    p_up.add_argument("--profile", default="readonly", choices=["readonly", "readonly-search"], help="工具权限预设")
+    p_up.add_argument("--profile", default="readonly", choices=["readonly", "readonly-search"], help="只读预设（兼容参数）")
     p_up.add_argument("--server-name", default="LocalWorkspace", help="MCP Server 展示名")
     p_up.add_argument("--secret-path", default="", help="自定义端点路径（固定域名模式默认自动保存并复用本地随机路径）")
     p_up.add_argument("--rotate-secret", action="store_true", help="强制轮换并生成新的高强度随机端点路径（旧链接立即失效）")
-    p_up.add_argument("--allowed-exts", default="", help="覆盖允许读取的逗号分隔后缀白名单")
+    p_up.add_argument("--allowed-exts", default="", help="覆盖允许读写的逗号分隔后缀白名单")
+    p_up.add_argument(
+        "--active-window",
+        default="",
+        help="允许开启的本地时段（格式 HH:MM-HH:MM，如 09:00-22:00 或跨夜 22:00-06:00；留空不限）",
+    )
+    p_up.add_argument(
+        "--wait-for-window",
+        action="store_true",
+        help="若当前未到 --active-window 开始时间，等待进入时段后自动启动",
+    )
     p_up.add_argument(
         "--idle-timeout",
         type=int,
         default=30,
-        help="MCP 端点连续无有效访问自动终止时间（分钟，默认 30；传 0 关闭该功能）",
+        help="MCP 端点连续无有效访问自动终止时间（分钟，默认 30；传 0 关闭）",
+    )
+    p_up.add_argument(
+        "--idle-edit-timeout",
+        type=int,
+        default=0,
+        help="工作区连续无编辑（无写入调用且文件无变化）自动终止时间（分钟，默认 0 关闭）",
     )
     p_up.add_argument(
         "--ttl",
         type=int,
         default=240,
-        help="最长运行上限时间（分钟，默认 240；传 0 关闭硬上限）",
+        help="最长运行上限时间（分钟，默认 240；传 0 关闭）",
     )
     p_up.add_argument("--named-tunnel", default="", help="Cloudflare Named Tunnel 名称")
     p_up.add_argument("--named-url", default="", help="Cloudflare Named Tunnel 绑定的 HTTPS 域名")
@@ -897,7 +1050,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--vps-remote-port", type=int, default=8000, help="VPS 侧监听的回环转发端口（供 Caddy/Nginx 反代）")
     p_up.add_argument("--allow-broad-root", action="store_true", help="显式允许暴露根目录或主目录（高风险）")
     p_up.add_argument("--replace", action="store_true", help="若同名实例已在运行，先停止再重启")
-    p_up.add_argument("--foreground", action="store_true", help="前台常驻守护（推荐在 Agent 后台任务/Daemon 模式中使用，避免子进程被回收）")
+    p_up.add_argument("--foreground", action="store_true", help="前台常驻守护（推荐在 Agent 后台任务/Daemon 模式中使用）")
     p_up.add_argument("--json", action="store_true", help="输出机器可读 JSON")
     p_up.set_defaults(func=cmd_up)
 

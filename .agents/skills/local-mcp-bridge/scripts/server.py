@@ -6,15 +6,18 @@
 # ///
 """Hardened local FastMCP Streamable HTTP server for local-mcp-bridge skill.
 
-Security features:
-- Loopback-only binding (127.0.0.1)
-- Strict directory sandbox with symlink/traversal escape prevention
-- Blocks hidden dotfiles/dotdirs (e.g. .env, .git, .ssh) by default
-- Pure-text extension allowlist + file size cap
-- High-entropy secret endpoint path (refuses bare /mcp)
-- Idle auto-shutdown (only valid requests to secret_path reset the timer; configurable, 0=disabled)
-- Hard max TTL cap (configurable, 0=disabled)
-- Full teardown on expiry (kills tunnel PID from state.json + disables Tailscale Funnel if active)
+Capabilities:
+- Loopback-only binding (127.0.0.1) & high-entropy secret path (refuses /mcp)
+- Strict directory sandbox + hidden file/dir isolation
+- Granular permissions: r (read), w (write), d (delete) — default r
+- Exact tool allowlist (--tools), double-checked against permissions
+- Safe soft-delete to <BASE_DIR>/.mcp_trash by default (hard delete requires explicit opt-in)
+- Active time window enforcement (--active-window HH:MM-HH:MM)
+- Auto-shutdown watchdogs:
+  - Idle access timeout (scanner-proof, resets only on exact secret_path)
+  - Idle edit timeout (resets on MCP write/delete calls OR local workspace file edits)
+  - Hard max runtime TTL
+- Full teardown on expiry (kills tunnel PID from state.json + disables Tailscale Funnel)
 """
 
 from __future__ import annotations
@@ -28,6 +31,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -48,6 +52,17 @@ DEFAULT_ALLOWED_EXTENSIONS = {
     ".yml",
 }
 
+# Tool catalog mapping tool_name -> required permission flag ("r", "w", or "d")
+TOOL_CATALOG: dict[str, str] = {
+    "list_files": "r",
+    "read_file": "r",
+    "search_text": "r",
+    "write_file": "w",
+    "append_file": "w",
+    "make_dir": "w",
+    "delete_file": "d",
+}
+
 SERVER_NAME = os.getenv("MCP_SERVER_NAME", "LocalWorkspace")
 BASE_DIR = Path(os.getenv("MCP_WORKSPACE_DIR", "./mcp_workspace")).resolve()
 BASE_DIR.mkdir(parents=True, exist_ok=True)
@@ -55,6 +70,8 @@ BASE_DIR.mkdir(parents=True, exist_ok=True)
 MAX_FILE_SIZE_BYTES = int(os.getenv("MCP_MAX_FILE_BYTES", str(1 * 1024 * 1024)))
 PROFILE = os.getenv("MCP_PROFILE", "readonly").strip().lower()
 ALLOW_HIDDEN = os.getenv("MCP_ALLOW_HIDDEN", "0").strip() == "1"
+HARD_DELETE = os.getenv("MCP_HARD_DELETE", "0").strip() == "1"
+TRASH_DIR_NAME = ".mcp_trash"
 
 _raw_exts = os.getenv("MCP_ALLOWED_EXTS", "").strip()
 if _raw_exts:
@@ -66,7 +83,60 @@ if _raw_exts:
 else:
     ALLOWED_EXTENSIONS = set(DEFAULT_ALLOWED_EXTENSIONS)
 
-mcp = FastMCP(SERVER_NAME)
+
+def _parse_permissions(raw: str) -> set[str]:
+    cleaned = raw.strip().lower() or "r"
+    invalid = set(cleaned) - {"r", "w", "d"}
+    if invalid:
+        raise ValueError(f"非法的权限字符: {''.join(sorted(invalid))}（仅允许 r/w/d 组合）")
+    return set(cleaned)
+
+
+def _resolve_enabled_tools(perms: set[str], raw_tools: str, profile: str) -> list[str]:
+    if raw_tools.strip():
+        requested = [t.strip() for t in raw_tools.split(",") if t.strip()]
+        unknown = [t for t in requested if t not in TOOL_CATALOG]
+        if unknown:
+            raise ValueError(f"未知的工具名称: {', '.join(unknown)}（可选: {', '.join(TOOL_CATALOG)}）")
+        for tool_name in requested:
+            req_perm = TOOL_CATALOG[tool_name]
+            if req_perm not in perms:
+                raise ValueError(
+                    f"安全拦截：工具 '{tool_name}' 需要 '{req_perm}' 权限，但当前仅授权 '{''.join(sorted(perms))}'"
+                )
+        # Preserve unique order
+        return list(dict.fromkeys(requested))
+
+    enabled: list[str] = []
+    if "r" in perms:
+        enabled.extend(["list_files", "read_file"])
+        if profile == "readonly-search":
+            enabled.append("search_text")
+    if "w" in perms:
+        enabled.extend(["write_file", "append_file", "make_dir"])
+    if "d" in perms:
+        enabled.append("delete_file")
+    return enabled
+
+
+PERMISSIONS = _parse_permissions(os.getenv("MCP_PERMISSIONS", "r"))
+ENABLED_TOOLS = _resolve_enabled_tools(PERMISSIONS, os.getenv("MCP_TOOLS", ""), PROFILE)
+
+# Shared mutable state for watchdogs
+_ACTIVITY_STATE = {
+    "last_access": time.monotonic(),
+    "last_edit": time.monotonic(),
+}
+
+
+def _touch_access() -> None:
+    _ACTIVITY_STATE["last_access"] = time.monotonic()
+
+
+def _touch_edit() -> None:
+    now = time.monotonic()
+    _ACTIVITY_STATE["last_edit"] = now
+    _ACTIVITY_STATE["last_access"] = now
 
 
 def _has_hidden_segment(rel_path: Path) -> bool:
@@ -85,38 +155,45 @@ def _safe_path(relative_path: str) -> Path:
     return target
 
 
-@mcp.tool()
-def list_files(sub_dir: str = "") -> list[str]:
-    """列出本地工作区指定子目录下的文件和文件夹名称"""
-    target = _safe_path(sub_dir)
-    if not target.exists() or not target.is_dir():
-        raise FileNotFoundError(f"目录不存在: {sub_dir}")
-    names: list[str] = []
-    for p in target.iterdir():
-        if not ALLOW_HIDDEN and p.name.startswith("."):
-            continue
-        names.append(p.name)
-    return sorted(names)
+def _check_ext_allowed(path: Path) -> None:
+    if path.suffix.lower() not in ALLOWED_EXTENSIONS:
+        raise ValueError(f"安全拦截：不允许操作 {path.suffix or '(无后缀)'} 类型的文件")
 
 
-@mcp.tool()
-def read_file(file_path: str) -> str:
-    """安全读取本地工作区内的纯文本文件内容（受后缀白名单与大小限制）"""
-    target = _safe_path(file_path)
-    if not target.exists() or not target.is_file():
-        raise FileNotFoundError(f"文件不存在: {file_path}")
+mcp = FastMCP(SERVER_NAME)
 
-    if target.suffix.lower() not in ALLOWED_EXTENSIONS:
-        raise ValueError(f"安全拦截：不允许读取 {target.suffix or '(无后缀)'} 类型的文件")
+if "list_files" in ENABLED_TOOLS:
 
-    if target.stat().st_size > MAX_FILE_SIZE_BYTES:
-        limit_kb = MAX_FILE_SIZE_BYTES // 1024
-        raise ValueError(f"安全拦截：文件超过 {limit_kb} KB 大小限制")
+    @mcp.tool()
+    def list_files(sub_dir: str = "") -> list[str]:
+        """列出本地工作区指定子目录下的文件和文件夹名称"""
+        target = _safe_path(sub_dir)
+        if not target.exists() or not target.is_dir():
+            raise FileNotFoundError(f"目录不存在: {sub_dir}")
+        names: list[str] = []
+        for p in target.iterdir():
+            if not ALLOW_HIDDEN and p.name.startswith("."):
+                continue
+            names.append(p.name)
+        return sorted(names)
 
-    return target.read_text(encoding="utf-8")
+
+if "read_file" in ENABLED_TOOLS:
+
+    @mcp.tool()
+    def read_file(file_path: str) -> str:
+        """安全读取本地工作区内的纯文本文件内容（受后缀白名单与大小限制）"""
+        target = _safe_path(file_path)
+        if not target.exists() or not target.is_file():
+            raise FileNotFoundError(f"文件不存在: {file_path}")
+        _check_ext_allowed(target)
+        if target.stat().st_size > MAX_FILE_SIZE_BYTES:
+            limit_kb = MAX_FILE_SIZE_BYTES // 1024
+            raise ValueError(f"安全拦截：文件超过 {limit_kb} KB 大小限制")
+        return target.read_text(encoding="utf-8")
 
 
-if PROFILE == "readonly-search":
+if "search_text" in ENABLED_TOOLS:
 
     @mcp.tool()
     def search_text(query: str, sub_dir: str = "", max_results: int = 30) -> list[dict[str, Any]]:
@@ -167,11 +244,96 @@ if PROFILE == "readonly-search":
         return matches
 
 
-class IdleActivityMiddleware:
-    """Pure ASGI middleware that tracks activity ONLY on the exact secret MCP endpoint path.
+if "write_file" in ENABLED_TOOLS:
 
-    Random internet scans against /, /mcp, or /.well-known/* will NOT reset the idle timer.
-    """
+    @mcp.tool()
+    def write_file(file_path: str, content: str, overwrite: bool = True) -> str:
+        """在受限工作区内创建或覆写纯文本文件（受后缀白名单与大小限制）"""
+        target = _safe_path(file_path)
+        _check_ext_allowed(target)
+        encoded = content.encode("utf-8")
+        if len(encoded) > MAX_FILE_SIZE_BYTES:
+            limit_kb = MAX_FILE_SIZE_BYTES // 1024
+            raise ValueError(f"安全拦截：写入内容超过 {limit_kb} KB 大小限制")
+        if target.exists():
+            if target.is_dir():
+                raise IsADirectoryError(f"目标是目录而非文件: {file_path}")
+            if not overwrite:
+                raise FileExistsError(f"文件已存在且 overwrite=False: {file_path}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(encoded)
+        _touch_edit()
+        return f"已写入 {target.relative_to(BASE_DIR).as_posix()} ({len(encoded)} bytes)"
+
+
+if "append_file" in ENABLED_TOOLS:
+
+    @mcp.tool()
+    def append_file(file_path: str, content: str) -> str:
+        """向受限工作区内的纯文本文件末尾追加内容（受后缀白名单与大小限制）"""
+        target = _safe_path(file_path)
+        _check_ext_allowed(target)
+        add_bytes = content.encode("utf-8")
+        existing_size = target.stat().st_size if target.exists() and target.is_file() else 0
+        if target.exists() and target.is_dir():
+            raise IsADirectoryError(f"目标是目录而非文件: {file_path}")
+        if existing_size + len(add_bytes) > MAX_FILE_SIZE_BYTES:
+            limit_kb = MAX_FILE_SIZE_BYTES // 1024
+            raise ValueError(f"安全拦截：追加后文件将超过 {limit_kb} KB 大小限制")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("ab") as fh:
+            fh.write(add_bytes)
+        _touch_edit()
+        return f"已追加至 {target.relative_to(BASE_DIR).as_posix()} (+{len(add_bytes)} bytes)"
+
+
+if "make_dir" in ENABLED_TOOLS:
+
+    @mcp.tool()
+    def make_dir(sub_dir: str) -> str:
+        """在受限工作区内创建子目录"""
+        if not sub_dir or not sub_dir.strip():
+            raise ValueError("目录路径不能为空")
+        target = _safe_path(sub_dir)
+        target.mkdir(parents=True, exist_ok=True)
+        _touch_edit()
+        return f"已创建目录 {target.relative_to(BASE_DIR).as_posix()}"
+
+
+if "delete_file" in ENABLED_TOOLS:
+
+    @mcp.tool()
+    def delete_file(file_path: str) -> str:
+        """安全删除受限工作区内的单个文件（默认移入 .mcp_trash 可恢复回收目录）"""
+        if not file_path or not file_path.strip():
+            raise ValueError("文件路径不能为空")
+        target = _safe_path(file_path)
+        if target == BASE_DIR:
+            raise ValueError("安全拦截：禁止删除工作区根目录")
+        if not target.exists():
+            raise FileNotFoundError(f"文件不存在: {file_path}")
+        if target.is_dir():
+            raise ValueError("安全拦截：delete_file 仅允许删除单个文件，不支持递归删目录")
+        _check_ext_allowed(target)
+
+        rel = target.relative_to(BASE_DIR).as_posix()
+        if HARD_DELETE:
+            target.unlink()
+            _touch_edit()
+            return f"已永久删除 {rel}"
+
+        trash_root = BASE_DIR / TRASH_DIR_NAME
+        trash_root.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe_flat = rel.replace("/", "__")
+        dest = trash_root / f"{stamp}_{safe_flat}"
+        shutil.move(str(target), str(dest))
+        _touch_edit()
+        return f"已安全移入回收目录 {TRASH_DIR_NAME}/{dest.name}（原路径: {rel}）"
+
+
+class IdleActivityMiddleware:
+    """Pure ASGI middleware that tracks activity ONLY on the exact secret MCP endpoint path."""
 
     def __init__(self, app: Any, secret_path: str, on_activity: Callable[[], None]) -> None:
         self.app = app
@@ -184,6 +346,61 @@ class IdleActivityMiddleware:
             if req_path == self.secret_path:
                 self.on_activity()
         await self.app(scope, receive, send)
+
+
+def _parse_active_window(raw: str) -> tuple[int, int] | None:
+    """Parse 'HH:MM-HH:MM' into (start_minute_of_day, end_minute_of_day)."""
+    val = raw.strip()
+    if not val:
+        return None
+    parts = val.split("-")
+    if len(parts) != 2:
+        raise ValueError(f"无效的 --active-window 格式: {val}（应为 HH:MM-HH:MM，如 09:00-22:00）")
+    mins: list[int] = []
+    for part in parts:
+        hm = part.strip().split(":")
+        if len(hm) != 2:
+            raise ValueError(f"无效的时间格式: {part}（应为 HH:MM）")
+        h, m = int(hm[0]), int(hm[1])
+        if not (0 <= h <= 23 and 0 <= m <= 59):
+            raise ValueError(f"时间超出范围: {part}")
+        mins.append(h * 60 + m)
+    if mins[0] == mins[1]:
+        raise ValueError("--active-window 开始与结束时间不能相同")
+    return mins[0], mins[1]
+
+
+def _is_in_active_window(window: tuple[int, int], now: datetime | None = None) -> bool:
+    dt = now or datetime.now()
+    cur = dt.hour * 60 + dt.minute
+    start, end = window
+    if start < end:
+        return start <= cur < end
+    # Overnight window e.g. 22:00-06:00
+    return cur >= start or cur < end
+
+
+def _workspace_fingerprint() -> tuple[int, float]:
+    """Lightweight snapshot (entry_count, max_mtime_ns) of non-hidden workspace files for edit detection."""
+    count = 0
+    max_mtime = 0.0
+    try:
+        for root, dirs, files in os.walk(BASE_DIR):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for name in files:
+                if name.startswith("."):
+                    continue
+                p = Path(root) / name
+                try:
+                    st = p.stat()
+                    count += 1
+                    if st.st_mtime > max_mtime:
+                        max_mtime = st.st_mtime
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return count, max_mtime
 
 
 def _kill_pid(pid: int | None) -> None:
@@ -241,26 +458,53 @@ def _cleanup_on_shutdown() -> None:
 
 def _start_watchdogs(
     idle_seconds: float,
+    idle_edit_seconds: float,
     ttl_seconds: float,
-    get_last_activity: Callable[[], float],
+    active_window: tuple[int, int] | None,
 ) -> None:
-    if idle_seconds <= 0 and ttl_seconds <= 0:
+    if idle_seconds <= 0 and idle_edit_seconds <= 0 and ttl_seconds <= 0 and active_window is None:
         return
 
     started_at = time.monotonic()
-    poll_interval = 1.0 if (0 < idle_seconds <= 60 or 0 < ttl_seconds <= 60) else 5.0
+    fast_poll = any(0 < v <= 60 for v in (idle_seconds, idle_edit_seconds, ttl_seconds))
+    poll_interval = 1.0 if fast_poll else 5.0
+    last_fp = _workspace_fingerprint() if idle_edit_seconds > 0 else None
 
     def _loop() -> None:
+        nonlocal last_fp
         while True:
             time.sleep(poll_interval)
             now = time.monotonic()
-            if idle_seconds > 0 and (now - get_last_activity()) >= idle_seconds:
+
+            if active_window is not None and not _is_in_active_window(active_window):
+                print(
+                    "[*] 当前时间已超出允许开启时段 (--active-window)，自动终止服务并清理隧道。",
+                    flush=True,
+                )
+                _cleanup_on_shutdown()
+                os._exit(0)
+
+            if idle_edit_seconds > 0:
+                cur_fp = _workspace_fingerprint()
+                if cur_fp != last_fp:
+                    last_fp = cur_fp
+                    _ACTIVITY_STATE["last_edit"] = now
+                if (now - _ACTIVITY_STATE["last_edit"]) >= idle_edit_seconds:
+                    print(
+                        f"[*] 工作区已连续 {idle_edit_seconds:.0f} 秒无编辑变化，触发无编辑自动终止并清理隧道。",
+                        flush=True,
+                    )
+                    _cleanup_on_shutdown()
+                    os._exit(0)
+
+            if idle_seconds > 0 and (now - _ACTIVITY_STATE["last_access"]) >= idle_seconds:
                 print(
                     f"[*] MCP 端点已连续 {idle_seconds:.0f} 秒无有效访问，触发空闲自动终止并清理隧道。",
                     flush=True,
                 )
                 _cleanup_on_shutdown()
                 os._exit(0)
+
             if ttl_seconds > 0 and (now - started_at) >= ttl_seconds:
                 print(
                     f"[*] 达到最长运行上限 ({ttl_seconds:.0f} 秒)，触发 TTL 自动终止并清理隧道。",
@@ -293,6 +537,16 @@ def main() -> None:
         )
         sys.exit(2)
 
+    active_window_raw = os.getenv("MCP_ACTIVE_WINDOW", "").strip()
+    active_window = _parse_active_window(active_window_raw)
+    if active_window is not None and not _is_in_active_window(active_window):
+        print(
+            f"当前时间 ({datetime.now().strftime('%H:%M')}) 不在开启时段 ({active_window_raw}) 内，拒绝启动。",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(3)
+
     port = int(os.getenv("MCP_PORT", "8000"))
     secret_path = _validate_secret_path(os.getenv("MCP_SECRET_PATH", ""))
 
@@ -302,30 +556,37 @@ def main() -> None:
     else:
         idle_seconds = max(0.0, float(os.getenv("MCP_IDLE_TIMEOUT_MINUTES", "30")) * 60.0)
 
+    idle_edit_override = os.getenv("MCP_IDLE_EDIT_TIMEOUT_SECONDS", "").strip()
+    if idle_edit_override:
+        idle_edit_seconds = max(0.0, float(idle_edit_override))
+    else:
+        idle_edit_seconds = max(0.0, float(os.getenv("MCP_IDLE_EDIT_TIMEOUT_MINUTES", "0")) * 60.0)
+
     ttl_seconds = max(0.0, float(os.getenv("MCP_TTL_MINUTES", "240")) * 60.0)
 
-    activity_state = {"last": time.monotonic()}
-
-    def _touch() -> None:
-        activity_state["last"] = time.monotonic()
-
-    _start_watchdogs(idle_seconds, ttl_seconds, lambda: activity_state["last"])
+    _ACTIVITY_STATE["last_access"] = time.monotonic()
+    _ACTIVITY_STATE["last_edit"] = time.monotonic()
+    _start_watchdogs(idle_seconds, idle_edit_seconds, ttl_seconds, active_window)
 
     local_url = f"http://{host}:{port}{secret_path}"
     print("=" * 60, flush=True)
-    print(f"[*] 服务名称:       {SERVER_NAME} (profile={PROFILE})", flush=True)
+    print(f"[*] 服务名称:       {SERVER_NAME} (permissions={''.join(sorted(PERMISSIONS))})", flush=True)
     print(f"[*] 受限工作区目录: {BASE_DIR}", flush=True)
+    print(f"[*] 开放工具:       {', '.join(ENABLED_TOOLS)}", flush=True)
     print(f"[*] 本地监听地址:   {local_url}", flush=True)
+    print(f"[*] 允许开启时段:   {active_window_raw or '不限'}", flush=True)
     print(
-        f"[*] 空闲自动终止:   {idle_seconds / 60:.1f} 分钟 (0=已关闭)"
-        if idle_seconds > 0
-        else "[*] 空闲自动终止:   已关闭",
+        f"[*] 无访问自动终止: {idle_seconds / 60:.1f} 分钟" if idle_seconds > 0 else "[*] 无访问自动终止: 已关闭",
         flush=True,
     )
     print(
-        f"[*] 最长运行 TTL:   {ttl_seconds / 60:.1f} 分钟 (0=已关闭)"
-        if ttl_seconds > 0
-        else "[*] 最长运行 TTL:   已关闭",
+        f"[*] 无编辑自动终止: {idle_edit_seconds / 60:.1f} 分钟"
+        if idle_edit_seconds > 0
+        else "[*] 无编辑自动终止: 已关闭",
+        flush=True,
+    )
+    print(
+        f"[*] 最长运行 TTL:   {ttl_seconds / 60:.1f} 分钟" if ttl_seconds > 0 else "[*] 最长运行 TTL:   已关闭",
         flush=True,
     )
     print(f"MCP_READY_URL={local_url}", flush=True)
@@ -338,7 +599,7 @@ def main() -> None:
             Middleware(
                 IdleActivityMiddleware,
                 secret_path=secret_path,
-                on_activity=_touch,
+                on_activity=_touch_access,
             )
         ],
     )
