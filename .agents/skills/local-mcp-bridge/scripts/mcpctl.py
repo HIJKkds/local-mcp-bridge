@@ -50,6 +50,7 @@ from _common import (
     kill_pid,
     parse_active_window,
     parse_allowed_extensions,
+    parse_cmd_allowlist,
     restrict_dir_mode,
     restrict_file_mode,
 )
@@ -150,11 +151,11 @@ def _validate_secret_path_value(sp: str) -> str:
 
 def _validate_permissions_and_tools(permissions_raw: str, tools_raw: str) -> tuple[str, str]:
     cleaned = permissions_raw.strip().lower() or "r"
-    invalid = set(cleaned) - {"r", "w", "d"}
+    invalid = set(cleaned) - {"r", "w", "d", "x"}
     if invalid:
-        raise ValueError(f"非法的 --permissions 值: {permissions_raw}（仅允许 r/w/d 组合，如 r、rw、rwd）")
+        raise ValueError(f"非法的 --permissions 值: {permissions_raw}（仅允许 r/w/d/x 组合，如 r、rw、rwd、rwx）")
     perms_set = set(cleaned)
-    canonical_perms = "".join(ch for ch in ("r", "w", "d") if ch in perms_set)
+    canonical_perms = "".join(ch for ch in ("r", "w", "d", "x") if ch in perms_set)
 
     if not tools_raw.strip():
         return canonical_perms, ""
@@ -304,6 +305,8 @@ async def _verify_mcp_endpoint(url: str, check_sandbox: bool = False) -> list[st
                 probe_tool, probe_args = "replace_text", {"file_path": "../escape.txt", "old_text": "a", "new_text": "b"}
             elif "append_file" in tool_names:
                 probe_tool, probe_args = "append_file", {"file_path": "../escape.txt", "content": "x"}
+            elif "run_command" in tool_names:
+                probe_tool, probe_args = "run_command", {"argv": ["python", "--version"], "sub_dir": ".."}
 
             if probe_tool:
                 blocked = False
@@ -764,6 +767,20 @@ def cmd_up(args: argparse.Namespace) -> int:
     permissions, tools_csv = _validate_permissions_and_tools(args.permissions, args.tools)
     allowed_exts_set = parse_allowed_extensions(args.allowed_exts)
     allowed_exts_sorted = sorted(allowed_exts_set)
+    cmd_allowlist_set = parse_cmd_allowlist(args.cmd_allowlist)
+    cmd_allowlist_sorted = sorted(cmd_allowlist_set)
+
+    run_cmd_enabled = (
+        "run_command" in tools_csv.split(",") if tools_csv else ("x" in permissions)
+    )
+    if run_cmd_enabled and not cmd_allowlist_sorted and not args.allow_any_cmd:
+        raise ValueError(
+            "安全拦截：开启命令执行（x 权限 / run_command）时，必须提供命令白名单 --cmd-allowlist（如 git,pytest,python），"
+            "或在明确了解高风险后显式传入 --allow-any-cmd。"
+        )
+    if args.cmd_max_timeout <= 0:
+        raise ValueError("--cmd-max-timeout 必须 >= 1")
+
     active_window_raw = args.active_window.strip()
     active_window = parse_active_window(active_window_raw)
 
@@ -824,6 +841,9 @@ def cmd_up(args: argparse.Namespace) -> int:
             "MCP_PERMISSIONS": permissions,
             "MCP_TOOLS": tools_csv,
             "MCP_HARD_DELETE": "1" if args.hard_delete else "0",
+            "MCP_CMD_ALLOWLIST": ",".join(cmd_allowlist_sorted),
+            "MCP_ALLOW_ANY_CMD": "1" if args.allow_any_cmd else "0",
+            "MCP_CMD_MAX_TIMEOUT": str(args.cmd_max_timeout),
             "MCP_ACTIVE_WINDOW": active_window_raw,
             "MCP_IDLE_TIMEOUT_MINUTES": str(args.idle_timeout),
             "MCP_IDLE_EDIT_TIMEOUT_MINUTES": str(args.idle_edit_timeout),
@@ -934,6 +954,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         "tailscale_https_port": args.tailscale_https_port if active_provider == "tailscale" else None,
         "tools": local_tools,
         "allowed_exts": allowed_exts_sorted,
+        "cmd_allowlist": cmd_allowlist_sorted if run_cmd_enabled else [],
+        "allow_any_cmd": bool(args.allow_any_cmd) if run_cmd_enabled else False,
         "server_pid": server_pid,
         "tunnel_pid": tunnel_pid,
         "started_at": _now_iso(),
@@ -1019,12 +1041,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument(
         "--permissions",
         default="r",
-        help="开放权限组合：r（只读，默认含 list_files/read_file/search_text）、rw（读写）、rwd（读写删）",
+        help="开放权限组合：r（只读，默认）、rw（读写）、rwd（读写删）；可选加 x 开启命令执行（默认关闭，高风险）",
     )
     p_up.add_argument(
         "--tools",
         default="",
-        help="精确指定要开放的工具（逗号分隔，如 list_files,read_file,write_file）；留空按权限自动选择",
+        help="精确指定要开放的工具（逗号分隔，如 list_files,read_file,replace_text）；留空按权限自动选择",
+    )
+    p_up.add_argument(
+        "--cmd-allowlist",
+        default="",
+        help="开启 x 权限时允许执行的命令名白名单（逗号分隔，如 git,pytest,python,npm,uv；不含路径）",
+    )
+    p_up.add_argument(
+        "--allow-any-cmd",
+        action="store_true",
+        help="开启 x 权限时放开命令白名单限制（极高风险，仅在完全受控环境显式开启）",
+    )
+    p_up.add_argument(
+        "--cmd-max-timeout",
+        type=int,
+        default=120,
+        help="run_command 单次最大超时时间（秒，默认 120）",
     )
     p_up.add_argument("--hard-delete", action="store_true", help="删除文件时永久删除（默认安全移入 .mcp_trash 回收目录）")
     p_up.add_argument(

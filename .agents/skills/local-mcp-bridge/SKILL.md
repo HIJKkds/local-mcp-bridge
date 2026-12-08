@@ -17,7 +17,7 @@ description: >-
 ## Agent 安全红线（对所有方法生效，严禁违反）
 
 1. **禁止暴露宽泛或敏感目录**：绝不擅自传 `--allow-broad-root`；禁止将磁盘根目录（`/`、`C:\`）、用户主目录或 `.ssh` / `.aws` / `.gemini` / `~/.local-mcp-bridge` 设为 `--workspace`。
-2. **默认最小权限 + 安全软删**：默认 `--permissions r`（只读），禁止在用户未明确要求时开启 `w`（写）或 `d`（删）；开启 `d` 时默认软删至工作区 `.mcp_trash`，**严禁擅自传 `--hard-delete`**。严禁添加任意 Shell 命令执行工具。
+2. **默认最小权限 + 安全软删 + 命令执行默认关闭**：默认 `--permissions r`（只读），禁止在用户未明确要求时开启 `w`（写）、`d`（删）或 `x`（命令执行）；开启 `d` 时默认软删至 `.mcp_trash`（严禁擅自传 `--hard-delete`）；开启 `x`（`run_command`）时**必须优先要求用户配置 `--cmd-allowlist`**（如 `git,pytest,python`），严禁擅自传 `--allow-any-cmd`，并在交付时强提醒在云端保持 **始终询问（Always ask）**。
 3. **工具白名单受权限上限约束**：使用 `--tools` 指定工具时，必须确保所需权限已包含在 `--permissions` 中（脚本会做二次硬校验）。
 4. **强制 HTTPS、高强度路径与凭据隔离**：禁止明文 `http://` 公网地址与裸 `/mcp` 路径；严禁将 `CLOUDFLARE_TUNNEL_TOKEN` / `TUNNEL_TOKEN`、SSH 私钥或本机 `secret.txt` 写入代码、日志或聊天回复。
 5. **默认自动终止**：默认开启 `--idle-timeout 30`（30 分钟无访问自动停服并关隧道）与 `--ttl 240`（4 小时硬上限）；仅在用户明确要求时才传 `0` 关闭。
@@ -37,6 +37,7 @@ description: >-
 | `append_file` | `w` | 向工作区内的纯文本文件末尾追加内容 |
 | `make_dir` | `w` | 在工作区内创建子目录 |
 | `delete_file` | `d` | 删除单个文件（默认安全移入 `.mcp_trash`，禁止递归删目录） |
+| `run_command` | `x` | 在工作区内执行命令（默认关闭、无 shell 注入；必须配 `--cmd-allowlist` 或显式 `--allow-any-cmd`） |
 
 ---
 
@@ -56,7 +57,7 @@ uv run "<SKILL_DIR>/scripts/mcpctl.py" doctor
 
 1. **受限工作区（`--workspace`）**：用户指定的隔离目录（必填）。
 2. **权限、工具与文件后缀（`--permissions` / `--tools` / `--exts`）**：
-   - 权限：`r`（默认只读，启用 `list_files`、`read_file`、`search_text`）、`rw`（读写，含 `write_file`、`replace_text`、`append_file`、`make_dir`）、`rwd`（读写删，默认软删到 `.mcp_trash` 且防重名覆盖）。
+   - 权限：`r`（默认只读，启用 `list_files`、`read_file`、`search_text`）、`rw`（读写，含 `write_file`、`replace_text`、`append_file`、`make_dir`）、`rwd`（读写删，默认软删到 `.mcp_trash` 且防重名覆盖）；**可选高风险项 `+x`**（启用 `run_command`，默认关闭，需搭配 `--cmd-allowlist git,pytest,python` 或显式 `--allow-any-cmd`）。
    - 工具：可留空按权限自动启用对应工具集，或精确指定逗号分隔白名单（如 `--tools list_files,read_file,search_text,replace_text`）。
    - 后缀白名单：`--exts` 可自定义允许操作的文件类型（如 `--exts .c,.h,.ts,.tsx,.toml` 覆盖默认列表，或前缀加 `+` 如 `--exts +.ts,.tsx,.html` 在默认列表上追加）。
 3. **固定公网地址方案（必须完整呈现以下 3 项让用户选择）**：

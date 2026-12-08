@@ -49,6 +49,7 @@ from _common import (
     kill_pid,
     parse_active_window,
     parse_allowed_extensions,
+    parse_cmd_allowlist,
 )
 
 HEAVY_SKIP_DIRS = {
@@ -71,13 +72,25 @@ HARD_DELETE = os.getenv("MCP_HARD_DELETE", "0").strip() == "1"
 TRASH_DIR_NAME = ".mcp_trash"
 
 ALLOWED_EXTENSIONS = parse_allowed_extensions(os.getenv("MCP_ALLOWED_EXTS", ""))
+CMD_ALLOWLIST = parse_cmd_allowlist(os.getenv("MCP_CMD_ALLOWLIST", ""))
+ALLOW_ANY_CMD = os.getenv("MCP_ALLOW_ANY_CMD", "0").strip() == "1"
+CMD_MAX_TIMEOUT_SECONDS = max(1, min(int(os.getenv("MCP_CMD_MAX_TIMEOUT", "120")), 600))
+CMD_MAX_OUTPUT_CHARS = int(os.getenv("MCP_CMD_MAX_OUTPUT_CHARS", "32768"))
+
+_SENSITIVE_CHILD_ENV_KEYS = {
+    "CLOUDFLARE_TUNNEL_TOKEN",
+    "TUNNEL_TOKEN",
+    "MCP_SECRET_PATH",
+    "MCP_STATE_FILE",
+    "MCP_TTL_TAILSCALE_BIN",
+}
 
 
 def _parse_permissions(raw: str) -> set[str]:
     cleaned = raw.strip().lower() or "r"
-    invalid = set(cleaned) - {"r", "w", "d"}
+    invalid = set(cleaned) - {"r", "w", "d", "x"}
     if invalid:
-        raise ValueError(f"非法的权限字符: {''.join(sorted(invalid))}（仅允许 r/w/d 组合）")
+        raise ValueError(f"非法的权限字符: {''.join(sorted(invalid))}（仅允许 r/w/d/x 组合）")
     return set(cleaned)
 
 
@@ -101,6 +114,12 @@ def _resolve_enabled_tools(perms: set[str], raw_tools: str) -> list[str]:
 
 PERMISSIONS = _parse_permissions(os.getenv("MCP_PERMISSIONS", "r"))
 ENABLED_TOOLS = _resolve_enabled_tools(PERMISSIONS, os.getenv("MCP_TOOLS", ""))
+
+if "run_command" in ENABLED_TOOLS and not CMD_ALLOWLIST and not ALLOW_ANY_CMD:
+    raise ValueError(
+        "安全拦截：启用 run_command（x 权限）时必须配置 MCP_CMD_ALLOWLIST（如 git,pytest,python），"
+        "或显式设置 MCP_ALLOW_ANY_CMD=1。"
+    )
 
 _ACTIVITY_STATE = {
     "last_access": time.monotonic(),
@@ -391,6 +410,85 @@ if "delete_file" in ENABLED_TOOLS:
         return f"已安全移入回收目录 {TRASH_DIR_NAME}/{dest.name}（原路径: {rel}）"
 
 
+if "run_command" in ENABLED_TOOLS:
+
+    @mcp.tool()
+    def run_command(
+        argv: list[str],
+        sub_dir: str = "",
+        timeout_seconds: int = 30,
+    ) -> dict[str, Any]:
+        """在受限工作区内执行命令（无 shell 解释，防注入；受命令白名单、目录沙盒、超时与输出上限约束）"""
+        if not argv or not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
+            raise ValueError("argv 必须为非空字符串列表，例如 ['git', 'status']")
+        exe_raw = argv[0].strip()
+        if not exe_raw:
+            raise ValueError("命令名不能为空")
+
+        cwd_target = _safe_path(sub_dir)
+        if not cwd_target.exists() or not cwd_target.is_dir():
+            raise FileNotFoundError(f"工作目录不存在: {sub_dir}")
+
+        if not ALLOW_ANY_CMD:
+            if "/" in exe_raw or "\\" in exe_raw:
+                raise ValueError("安全拦截：白名单模式下禁止指定带路径的可执行文件，请直接传命令名")
+            exe_norm = exe_raw.lower()
+            if exe_norm.endswith(".exe"):
+                exe_norm = exe_norm[:-4]
+            if exe_norm not in CMD_ALLOWLIST:
+                raise ValueError(
+                    f"安全拦截：命令 '{exe_raw}' 不在允许白名单中（允许: {', '.join(sorted(CMD_ALLOWLIST))}）"
+                )
+        elif "/" in exe_raw or "\\" in exe_raw:
+            exe_path = Path(exe_raw)
+            if not exe_path.is_absolute():
+                _safe_path(exe_raw)
+
+        resolved_exe = shutil.which(exe_raw)
+        if not resolved_exe and (Path(exe_raw).exists()):
+            resolved_exe = str(Path(exe_raw).resolve())
+        if not resolved_exe:
+            raise FileNotFoundError(f"未找到可执行命令: {exe_raw}")
+
+        timeout = max(1, min(int(timeout_seconds), CMD_MAX_TIMEOUT_SECONDS))
+        child_env = {k: v for k, v in os.environ.items() if k not in _SENSITIVE_CHILD_ENV_KEYS}
+
+        _touch_edit()
+        try:
+            proc = subprocess.run(
+                [resolved_exe, *argv[1:]],
+                cwd=str(cwd_target),
+                env=child_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                shell=False,
+                check=False,
+            )
+            stdout = proc.stdout or ""
+            stderr = proc.stderr or ""
+            truncated = False
+            if len(stdout) > CMD_MAX_OUTPUT_CHARS:
+                stdout = stdout[:CMD_MAX_OUTPUT_CHARS] + "\n...[stdout truncated]"
+                truncated = True
+            if len(stderr) > CMD_MAX_OUTPUT_CHARS:
+                stderr = stderr[:CMD_MAX_OUTPUT_CHARS] + "\n...[stderr truncated]"
+                truncated = True
+            _touch_edit()
+            return {
+                "exit_code": proc.returncode,
+                "cwd": cwd_target.relative_to(BASE_DIR).as_posix() if cwd_target != BASE_DIR else ".",
+                "stdout": stdout,
+                "stderr": stderr,
+                "truncated": truncated,
+            }
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"命令执行超过 {timeout} 秒已终止") from exc
+
+
 class IdleActivityMiddleware:
     """Pure ASGI middleware that tracks activity ONLY on the exact secret MCP endpoint path."""
 
@@ -584,6 +682,9 @@ def main() -> None:
     print(f"[*] 受限工作区目录: {BASE_DIR}", flush=True)
     print(f"[*] 开放工具:       {', '.join(ENABLED_TOOLS)}", flush=True)
     print(f"[*] 允许后缀白名单: {', '.join(sorted(ALLOWED_EXTENSIONS))}", flush=True)
+    if "run_command" in ENABLED_TOOLS:
+        cmd_policy = "任意命令 (ALLOW_ANY_CMD)" if ALLOW_ANY_CMD else f"白名单: {', '.join(sorted(CMD_ALLOWLIST))}"
+        print(f"[*] 命令执行策略:   {cmd_policy} (max_timeout={CMD_MAX_TIMEOUT_SECONDS}s)", flush=True)
     print(f"[*] 本地监听地址:   {local_url}", flush=True)
     print(f"[*] 允许开启时段:   {active_window_raw or '不限'}", flush=True)
     print(

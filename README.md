@@ -84,8 +84,11 @@ uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py tools
 | 功能 | 参数 | 默认值 | 示例 |
 | :--- | :--- | :--- | :--- |
 | 指定工作区 | `--workspace` | 必填 | `--workspace "/path/to/workspace"` |
-| 指定权限（读写删） | `--permissions` | `r`（只读：含读/列/搜索） | `--permissions r` / `rw` / `rwd`（`w` 含 `write_file`/`replace_text`/`append_file`/`make_dir`） |
+| 指定权限（读写删/执行） | `--permissions` | `r`（只读：含读/列/搜索） | `--permissions r` / `rw` / `rwd`；可选加 `x` 启用 `run_command`（默认关闭） |
 | 指定工具白名单 | `--tools` | 按权限自动启用 | `--tools list_files,read_file,replace_text` |
+| 命令执行白名单（需 `x` 权限） | `--cmd-allowlist` | 空（禁止执行） | `--permissions rwx --cmd-allowlist git,pytest,python,uv` |
+| 放开任意命令（极高风险） | `--allow-any-cmd` | 关闭 | `--permissions rwdx --allow-any-cmd` |
+| 命令单次超时上限 | `--cmd-max-timeout` | `120` 秒 | `--cmd-max-timeout 60` |
 | 自定义文件后缀白名单 | `--exts` | `.txt,.md,.json,.csv,.py,.log,.yaml,.yml` | `--exts .c,.h,.ts,.tsx,.toml` 或追加 `--exts +.ts,.tsx,.html` |
 | 永久删除（默认软删到 `.mcp_trash`） | `--hard-delete` | 关闭 | `--permissions rwd --hard-delete` |
 | Tailscale 多实例端口隔离 | `--tailscale-https-port` | `443` | `--tailscale-https-port 8443`（可选 `443/8443/10000`） |
@@ -111,6 +114,14 @@ uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py up \
   --idle-timeout 30 \
   --idle-edit-timeout 20 \
   --ttl 240
+
+# 可选：按需开启受控命令执行（仅允许白名单内的命令名，无 shell 注入）
+uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py up \
+  --workspace "/path/to/workspace" \
+  --provider tailscale \
+  --permissions rwx \
+  --cmd-allowlist git,pytest,python,uv \
+  --idle-timeout 30
 ```
 
 ---

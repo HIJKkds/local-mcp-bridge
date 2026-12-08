@@ -23,6 +23,7 @@ DEFAULT_ALLOWED_EXTENSIONS: tuple[str, ...] = (
 )
 
 SAFE_EXT_RE = re.compile(r"^\.[A-Za-z0-9][A-Za-z0-9_-]{0,15}$")
+SAFE_CMD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 # Single source of truth: tool_name -> {permission, description}
 TOOL_CATALOG: dict[str, dict[str, str]] = {
@@ -34,7 +35,27 @@ TOOL_CATALOG: dict[str, dict[str, str]] = {
     "append_file": {"permission": "w", "description": "向工作区内的纯文本文件末尾追加内容"},
     "make_dir": {"permission": "w", "description": "在工作区内创建子目录"},
     "delete_file": {"permission": "d", "description": "安全删除单个文件（默认移入 .mcp_trash 回收目录）"},
+    "run_command": {"permission": "x", "description": "在受限工作区内执行命令（高风险，默认关闭，需显式授权 x 权限与命令白名单）"},
 }
+
+
+def parse_cmd_allowlist(raw: str) -> set[str]:
+    """Parse comma-separated executable names (no paths) for run_command allowlist."""
+    val = raw.strip()
+    if not val:
+        return set()
+    allowed: set[str] = set()
+    for item in val.split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        if "/" in tok or "\\" in tok or not SAFE_CMD_NAME_RE.match(tok):
+            raise ValueError(f"安全拦截：非法的命令白名单项 '{tok}'（仅允许命令名如 git、pytest、python，禁止路径）")
+        norm = tok.lower()
+        if norm.endswith(".exe"):
+            norm = norm[:-4]
+        allowed.add(norm)
+    return allowed
 
 
 def parse_allowed_extensions(raw: str) -> set[str]:
