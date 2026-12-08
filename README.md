@@ -84,8 +84,9 @@ uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py tools
 | 功能 | 参数 | 默认值 | 示例 |
 | :--- | :--- | :--- | :--- |
 | 指定工作区 | `--workspace` | 必填 | `--workspace "/path/to/workspace"` |
-| 指定权限（读写删） | `--permissions` | `r`（只读：含读/列/搜索） | `--permissions r` / `rw` / `rwd` |
-| 指定工具白名单 | `--tools` | 按权限自动启用 | `--tools list_files,read_file` |
+| 指定权限（读写删） | `--permissions` | `r`（只读：含读/列/搜索） | `--permissions r` / `rw` / `rwd`（`w` 含 `write_file`/`replace_text`/`append_file`/`make_dir`） |
+| 指定工具白名单 | `--tools` | 按权限自动启用 | `--tools list_files,read_file,replace_text` |
+| 自定义文件后缀白名单 | `--exts` | `.txt,.md,.json,.csv,.py,.log,.yaml,.yml` | `--exts .c,.h,.ts,.tsx,.toml` 或追加 `--exts +.ts,.tsx,.html` |
 | 永久删除（默认软删到 `.mcp_trash`） | `--hard-delete` | 关闭 | `--permissions rwd --hard-delete` |
 | Tailscale 多实例端口隔离 | `--tailscale-https-port` | `443` | `--tailscale-https-port 8443`（可选 `443/8443/10000`） |
 | 指定开启时段 | `--active-window` | 不限 | `--active-window "09:00-22:00"`（支持跨夜 `22:00-06:00`） |
@@ -99,12 +100,13 @@ uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py tools
 ### 综合示例
 
 ```bash
-# 开放读写删权限、仅启用 4 个指定工具、限定 09:00-22:00 开启、20 分钟无编辑或 30 分钟无访问自动停服
+# 开放读写删权限、指定工具与代码后缀、限定 09:00-22:00 开启、20 分钟无编辑或 30 分钟无访问自动停服
 uv run .agents/skills/local-mcp-bridge/scripts/mcpctl.py up \
   --workspace "/path/to/workspace" \
   --provider tailscale \
   --permissions rwd \
-  --tools list_files,read_file,write_file,delete_file \
+  --tools list_files,read_file,search_text,replace_text,write_file,delete_file \
+  --exts "+.ts,.tsx,.html,.css,.toml" \
   --active-window "09:00-22:00" \
   --idle-timeout 30 \
   --idle-edit-timeout 20 \

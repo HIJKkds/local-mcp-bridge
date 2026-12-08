@@ -30,9 +30,10 @@ description: >-
 | 工具名 | 所需权限 | 说明 |
 | :--- | :---: | :--- |
 | `list_files` | `r` | 列出工作区子目录下的文件和文件夹 |
-| `read_file` | `r` | 读取白名单后缀的纯文本文件（<=1MB，屏蔽隐藏文件） |
+| `read_file` | `r` | 读取白名单纯文本文件（<=1MB，支持 `start_line`/`end_line` 分页与行号，屏蔽隐藏文件） |
 | `search_text` | `r` | 在白名单纯文本文件中按关键词搜索 |
 | `write_file` | `w` | 创建或覆写工作区内的纯文本文件（受后缀与 1MB 限制） |
+| `replace_text` | `w` | 精准局部替换文件中的指定文本片段（避免整文件覆写，默认要求唯一匹配） |
 | `append_file` | `w` | 向工作区内的纯文本文件末尾追加内容 |
 | `make_dir` | `w` | 在工作区内创建子目录 |
 | `delete_file` | `d` | 删除单个文件（默认安全移入 `.mcp_trash`，禁止递归删目录） |
@@ -54,9 +55,10 @@ uv run "<SKILL_DIR>/scripts/mcpctl.py" doctor
 向用户汇报 `doctor` 结果，并确认以下可选项（未提及项采用安全默认值）：
 
 1. **受限工作区（`--workspace`）**：用户指定的隔离目录（必填）。
-2. **权限与工具（`--permissions` / `--tools`）**：
-   - 权限：`r`（默认只读，启用 `list_files`、`read_file`、`search_text`）、`rw`（读写）、`rwd`（读写删，默认软删到 `.mcp_trash` 且防重名覆盖）。
-   - 工具：可留空按权限自动启用对应工具集，或精确指定逗号分隔白名单（如 `--tools list_files,read_file`）。
+2. **权限、工具与文件后缀（`--permissions` / `--tools` / `--exts`）**：
+   - 权限：`r`（默认只读，启用 `list_files`、`read_file`、`search_text`）、`rw`（读写，含 `write_file`、`replace_text`、`append_file`、`make_dir`）、`rwd`（读写删，默认软删到 `.mcp_trash` 且防重名覆盖）。
+   - 工具：可留空按权限自动启用对应工具集，或精确指定逗号分隔白名单（如 `--tools list_files,read_file,search_text,replace_text`）。
+   - 后缀白名单：`--exts` 可自定义允许操作的文件类型（如 `--exts .c,.h,.ts,.tsx,.toml` 覆盖默认列表，或前缀加 `+` 如 `--exts +.ts,.tsx,.html` 在默认列表上追加）。
 3. **固定公网地址方案（必须完整呈现以下 3 项让用户选择）**：
    - **方案 1：Tailscale Funnel（无自有域名首选 · 0 成本永久 `*.ts.net`）**
    - **方案 2：Cloudflare Named Tunnel（有自有域名首选 · 工业级稳定）**

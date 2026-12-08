@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 from datetime import datetime
@@ -10,16 +11,53 @@ from pathlib import Path
 
 IS_WINDOWS = os.name == "nt"
 
+DEFAULT_ALLOWED_EXTENSIONS: tuple[str, ...] = (
+    ".txt",
+    ".md",
+    ".json",
+    ".csv",
+    ".py",
+    ".log",
+    ".yaml",
+    ".yml",
+)
+
+SAFE_EXT_RE = re.compile(r"^\.[A-Za-z0-9][A-Za-z0-9_-]{0,15}$")
+
 # Single source of truth: tool_name -> {permission, description}
 TOOL_CATALOG: dict[str, dict[str, str]] = {
     "list_files": {"permission": "r", "description": "列出工作区子目录下的文件和文件夹"},
-    "read_file": {"permission": "r", "description": "读取白名单后缀的纯文本文件（<=1MB）"},
+    "read_file": {"permission": "r", "description": "读取白名单纯文本文件（支持 start_line/end_line 分页与行号）"},
     "search_text": {"permission": "r", "description": "在白名单纯文本文件中按关键词搜索"},
     "write_file": {"permission": "w", "description": "创建或覆写工作区内的纯文本文件"},
+    "replace_text": {"permission": "w", "description": "在工作区纯文本文件中精准局部替换指定片段（避免整文件覆写）"},
     "append_file": {"permission": "w", "description": "向工作区内的纯文本文件末尾追加内容"},
     "make_dir": {"permission": "w", "description": "在工作区内创建子目录"},
     "delete_file": {"permission": "d", "description": "安全删除单个文件（默认移入 .mcp_trash 回收目录）"},
 }
+
+
+def parse_allowed_extensions(raw: str) -> set[str]:
+    """Parse comma-separated extensions. Prefix with '+' (e.g. '+.ts,.tsx') to extend defaults."""
+    val = raw.strip()
+    if not val:
+        return set(DEFAULT_ALLOWED_EXTENSIONS)
+
+    extend_defaults = val.startswith("+")
+    if extend_defaults:
+        val = val[1:].strip()
+
+    parsed: set[str] = set(DEFAULT_ALLOWED_EXTENSIONS) if extend_defaults else set()
+    tokens = [item.strip().lower() for item in val.split(",") if item.strip()]
+    if not tokens:
+        raise ValueError("非法的 --exts 值：请至少提供一个有效后缀（例如 .py,.ts,.toml）")
+
+    for tok in tokens:
+        ext = tok if tok.startswith(".") else f".{tok}"
+        if not SAFE_EXT_RE.match(ext):
+            raise ValueError(f"安全拦截：非法的后缀格式 '{tok}'（应为类似 .py / .ts / .toml）")
+        parsed.add(ext)
+    return parsed
 
 
 def restrict_file_mode(path: Path) -> None:
@@ -68,7 +106,6 @@ def is_in_active_window(window: tuple[int, int], now: datetime | None = None) ->
     start, end = window
     if start < end:
         return start <= cur < end
-    # Overnight window e.g. 22:00-06:00
     return cur >= start or cur < end
 
 

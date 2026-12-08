@@ -49,6 +49,7 @@ from _common import (
     is_in_active_window,
     kill_pid,
     parse_active_window,
+    parse_allowed_extensions,
     restrict_dir_mode,
     restrict_file_mode,
 )
@@ -299,6 +300,8 @@ async def _verify_mcp_endpoint(url: str, check_sandbox: bool = False) -> list[st
                 probe_tool, probe_args = "make_dir", {"sub_dir": "../escape_dir"}
             elif "write_file" in tool_names:
                 probe_tool, probe_args = "write_file", {"file_path": "../escape.txt", "content": "x"}
+            elif "replace_text" in tool_names:
+                probe_tool, probe_args = "replace_text", {"file_path": "../escape.txt", "old_text": "a", "new_text": "b"}
             elif "append_file" in tool_names:
                 probe_tool, probe_args = "append_file", {"file_path": "../escape.txt", "content": "x"}
 
@@ -759,6 +762,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         raise ValueError("--idle-timeout、--idle-edit-timeout 和 --ttl 不能为负数（传 0 表示关闭）")
 
     permissions, tools_csv = _validate_permissions_and_tools(args.permissions, args.tools)
+    allowed_exts_set = parse_allowed_extensions(args.allowed_exts)
+    allowed_exts_sorted = sorted(allowed_exts_set)
     active_window_raw = args.active_window.strip()
     active_window = parse_active_window(active_window_raw)
 
@@ -832,7 +837,7 @@ def cmd_up(args: argparse.Namespace) -> int:
             env["MCP_TTL_TAILSCALE_BIN"] = ts_exe
             env["MCP_TTL_TAILSCALE_HTTPS_PORT"] = str(args.tailscale_https_port)
     if args.allowed_exts:
-        env["MCP_ALLOWED_EXTS"] = args.allowed_exts
+        env["MCP_ALLOWED_EXTS"] = ",".join(allowed_exts_sorted)
 
     server_log = sdir / "server.log"
     server_pid = _spawn_detached([sys.executable, "-u", str(SERVER_SCRIPT)], server_log, env=env)
@@ -928,6 +933,7 @@ def cmd_up(args: argparse.Namespace) -> int:
         "provider": active_provider,
         "tailscale_https_port": args.tailscale_https_port if active_provider == "tailscale" else None,
         "tools": local_tools,
+        "allowed_exts": allowed_exts_sorted,
         "server_pid": server_pid,
         "tunnel_pid": tunnel_pid,
         "started_at": _now_iso(),
@@ -953,6 +959,7 @@ def cmd_up(args: argparse.Namespace) -> int:
         print(f"实例名称:       {state['name']}  (provider={active_provider})", flush=True)
         print(f"受限工作区:     {state['workspace']}", flush=True)
         print(f"权限 / 工具:    {permissions}  ->  {', '.join(local_tools)}", flush=True)
+        print(f"允许后缀:       {', '.join(allowed_exts_sorted)}", flush=True)
         print(f"本地端点:       {local_url}", flush=True)
         if public_url:
             print(f"公网端点:       {public_url}", flush=True)
@@ -1037,7 +1044,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--server-name", default="LocalWorkspace", help="MCP Server 展示名")
     p_up.add_argument("--secret-path", default="", help="自定义端点路径（固定域名模式默认自动保存并复用本地随机路径）")
     p_up.add_argument("--rotate-secret", action="store_true", help="强制轮换并生成新的高强度随机端点路径（旧链接立即失效）")
-    p_up.add_argument("--allowed-exts", default="", help="覆盖允许读写的逗号分隔后缀白名单")
+    p_up.add_argument(
+        "--exts",
+        "--allowed-exts",
+        dest="allowed_exts",
+        default="",
+        help="允许读写的逗号分隔后缀白名单（如 .c,.h,.ts,.tsx,.toml；前缀加 + 如 +.ts,.tsx 表示在默认基础上追加）",
+    )
     p_up.add_argument(
         "--active-window",
         default="",

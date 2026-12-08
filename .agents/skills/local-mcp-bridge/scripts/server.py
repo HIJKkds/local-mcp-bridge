@@ -43,18 +43,13 @@ import uvicorn
 from fastmcp import FastMCP
 from starlette.middleware import Middleware
 
-from _common import TOOL_CATALOG, is_in_active_window, kill_pid, parse_active_window
-
-DEFAULT_ALLOWED_EXTENSIONS = {
-    ".txt",
-    ".md",
-    ".json",
-    ".csv",
-    ".py",
-    ".log",
-    ".yaml",
-    ".yml",
-}
+from _common import (
+    TOOL_CATALOG,
+    is_in_active_window,
+    kill_pid,
+    parse_active_window,
+    parse_allowed_extensions,
+)
 
 HEAVY_SKIP_DIRS = {
     "node_modules",
@@ -75,15 +70,7 @@ ALLOW_HIDDEN = os.getenv("MCP_ALLOW_HIDDEN", "0").strip() == "1"
 HARD_DELETE = os.getenv("MCP_HARD_DELETE", "0").strip() == "1"
 TRASH_DIR_NAME = ".mcp_trash"
 
-_raw_exts = os.getenv("MCP_ALLOWED_EXTS", "").strip()
-if _raw_exts:
-    ALLOWED_EXTENSIONS = {
-        ext.strip().lower() if ext.strip().startswith(".") else f".{ext.strip().lower()}"
-        for ext in _raw_exts.split(",")
-        if ext.strip()
-    }
-else:
-    ALLOWED_EXTENSIONS = set(DEFAULT_ALLOWED_EXTENSIONS)
+ALLOWED_EXTENSIONS = parse_allowed_extensions(os.getenv("MCP_ALLOWED_EXTS", ""))
 
 
 def _parse_permissions(raw: str) -> set[str]:
@@ -173,8 +160,13 @@ if "list_files" in ENABLED_TOOLS:
 if "read_file" in ENABLED_TOOLS:
 
     @mcp.tool()
-    def read_file(file_path: str) -> str:
-        """安全读取本地工作区内的纯文本文件内容（受后缀白名单与大小限制）"""
+    def read_file(
+        file_path: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        with_line_numbers: bool | None = None,
+    ) -> str:
+        """安全读取本地工作区内的纯文本文件；支持 start_line/end_line（1-based 闭区间）分页读取并附带行号"""
         target = _safe_path(file_path)
         _check_ext_allowed(target)
         if not target.exists() or not target.is_file():
@@ -182,7 +174,38 @@ if "read_file" in ENABLED_TOOLS:
         if target.stat().st_size > MAX_FILE_SIZE_BYTES:
             limit_kb = MAX_FILE_SIZE_BYTES // 1024
             raise ValueError(f"安全拦截：文件超过 {limit_kb} KB 大小限制")
-        return target.read_text(encoding="utf-8")
+
+        content = target.read_text(encoding="utf-8")
+        ranged = start_line is not None or end_line is not None
+        show_numbers = ranged if with_line_numbers is None else bool(with_line_numbers)
+
+        if not ranged and not show_numbers:
+            return content
+
+        lines = content.splitlines()
+        total = len(lines)
+        rel = target.relative_to(BASE_DIR).as_posix()
+
+        s = 1 if start_line is None else int(start_line)
+        e = total if end_line is None else int(end_line)
+        if s < 1:
+            raise ValueError("start_line 必须 >= 1")
+        if end_line is not None and e < s:
+            raise ValueError(f"end_line ({e}) 不能小于 start_line ({s})")
+
+        if total == 0:
+            return f"# {rel} (0 lines)"
+        if s > total:
+            return f"# {rel} (total {total} lines; start_line={s} 超出文件行数)"
+
+        actual_end = min(e, total)
+        sliced = lines[s - 1 : actual_end]
+        if show_numbers:
+            width = len(str(actual_end))
+            body = "\n".join(f"{idx:>{width}}: {line}" for idx, line in enumerate(sliced, start=s))
+        else:
+            body = "\n".join(sliced)
+        return f"# {rel} (lines {s}-{actual_end} of {total})\n{body}"
 
 
 if "search_text" in ENABLED_TOOLS:
@@ -256,6 +279,48 @@ if "write_file" in ENABLED_TOOLS:
         target.write_bytes(encoded)
         _touch_edit()
         return f"已写入 {target.relative_to(BASE_DIR).as_posix()} ({len(encoded)} bytes)"
+
+
+if "replace_text" in ENABLED_TOOLS:
+
+    @mcp.tool()
+    def replace_text(
+        file_path: str,
+        old_text: str,
+        new_text: str,
+        replace_all: bool = False,
+    ) -> str:
+        """在受限工作区纯文本文件中精准替换指定文本片段（避免整文件覆写；默认要求唯一匹配，或传 replace_all=True）"""
+        if not old_text:
+            raise ValueError("old_text 不能为空")
+        target = _safe_path(file_path)
+        _check_ext_allowed(target)
+        if not target.exists() or not target.is_file():
+            raise FileNotFoundError(f"文件不存在: {file_path}")
+        if target.stat().st_size > MAX_FILE_SIZE_BYTES:
+            limit_kb = MAX_FILE_SIZE_BYTES // 1024
+            raise ValueError(f"安全拦截：原文件超过 {limit_kb} KB 大小限制")
+
+        content = target.read_text(encoding="utf-8")
+        occurrences = content.count(old_text)
+        if occurrences == 0:
+            raise ValueError("未在文件中找到完全匹配的 old_text，未执行修改")
+        if occurrences > 1 and not replace_all:
+            raise ValueError(
+                f"找到 {occurrences} 处匹配的 old_text，请提供更多上下文使其唯一，或显式传 replace_all=True"
+            )
+
+        updated = content.replace(old_text, new_text) if replace_all else content.replace(old_text, new_text, 1)
+        encoded = updated.encode("utf-8")
+        if len(encoded) > MAX_FILE_SIZE_BYTES:
+            limit_kb = MAX_FILE_SIZE_BYTES // 1024
+            raise ValueError(f"安全拦截：替换后文件内容超过 {limit_kb} KB 大小限制")
+
+        target.write_bytes(encoded)
+        _touch_edit()
+        replaced_count = occurrences if replace_all else 1
+        rel = target.relative_to(BASE_DIR).as_posix()
+        return f"已替换 {rel} 中的 {replaced_count} 处内容 ({len(encoded)} bytes)"
 
 
 if "append_file" in ENABLED_TOOLS:
@@ -518,6 +583,7 @@ def main() -> None:
     print(f"[*] 服务名称:       {SERVER_NAME} (permissions={''.join(sorted(PERMISSIONS))})", flush=True)
     print(f"[*] 受限工作区目录: {BASE_DIR}", flush=True)
     print(f"[*] 开放工具:       {', '.join(ENABLED_TOOLS)}", flush=True)
+    print(f"[*] 允许后缀白名单: {', '.join(sorted(ALLOWED_EXTENSIONS))}", flush=True)
     print(f"[*] 本地监听地址:   {local_url}", flush=True)
     print(f"[*] 允许开启时段:   {active_window_raw or '不限'}", flush=True)
     print(
