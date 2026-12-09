@@ -69,6 +69,7 @@ BASE_DIR.mkdir(parents=True, exist_ok=True)
 MAX_FILE_SIZE_BYTES = int(os.getenv("MCP_MAX_FILE_BYTES", str(1 * 1024 * 1024)))
 ALLOW_HIDDEN = os.getenv("MCP_ALLOW_HIDDEN", "0").strip() == "1"
 HARD_DELETE = os.getenv("MCP_HARD_DELETE", "0").strip() == "1"
+STATELESS_HTTP = os.getenv("MCP_STATELESS_HTTP", "1").strip() != "0"
 TRASH_DIR_NAME = ".mcp_trash"
 
 ALLOWED_EXTENSIONS = parse_allowed_extensions(os.getenv("MCP_ALLOWED_EXTS", ""))
@@ -686,6 +687,7 @@ def main() -> None:
         cmd_policy = "任意命令 (ALLOW_ANY_CMD)" if ALLOW_ANY_CMD else f"白名单: {', '.join(sorted(CMD_ALLOWLIST))}"
         print(f"[*] 命令执行策略:   {cmd_policy} (max_timeout={CMD_MAX_TIMEOUT_SECONDS}s)", flush=True)
     print(f"[*] 本地监听地址:   {local_url}", flush=True)
+    print(f"[*] HTTP 会话模式:  {'stateless (防 404 断连)' if STATELESS_HTTP else 'stateful'}", flush=True)
     print(f"[*] 允许开启时段:   {active_window_raw or '不限'}", flush=True)
     print(
         f"[*] 无访问自动终止: {idle_seconds / 60:.1f} 分钟" if idle_seconds > 0 else "[*] 无访问自动终止: 已关闭",
@@ -707,6 +709,8 @@ def main() -> None:
     app = mcp.http_app(
         path=secret_path,
         transport="streamable-http",
+        stateless_http=STATELESS_HTTP,
+        session_idle_timeout=None,
         middleware=[
             Middleware(
                 IdleActivityMiddleware,
